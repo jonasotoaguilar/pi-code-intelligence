@@ -196,6 +196,47 @@ async function executeOp(
   };
 }
 
+/**
+ * T6a multi-operation cold proof: one gate-on call with several text/glob/directory items on a
+ * fresh copy with a counting structural stub — the consolidated text, structural calls made,
+ * and whether the shared planner context built any index (it must not for these lanes).
+ */
+export async function runExplicitOperationsCold(
+  root: string,
+  ops: readonly OperationItem[],
+): Promise<ColdOperationOutput> {
+  const counter = { calls: 0 };
+  const structural = countingStructural(counter);
+  const textual = createRipgrepProvider();
+  try {
+    const tool = gateTool(root, structural, textual, true);
+    const started = performance.now();
+    const out = await tool.execute("t6a-cold-multi", { queries: [...ops] }, undefined, undefined, {
+      cwd: root,
+      sessionManager: { getSessionId: () => "t6a-offline", getLeafId: () => "t6a-offline" },
+      isProjectTrusted: () => true,
+      signal: undefined,
+    });
+    const text = ((out["content"] as Array<{ text?: unknown }> | undefined) ?? [])
+      .map((block) => (typeof block.text === "string" ? block.text : "")).join("");
+    return {
+      arm: "SOP",
+      items: [],
+      text,
+      bytes: utf8(text),
+      estimatedTokens: estimateTokens(text),
+      latencyMs: performance.now() - started,
+      candidates: 0,
+      failures: out["isError"] === true ? ["multi call reported isError"] : [],
+      note: `multi ops (${ops.length}): ${ops.map((op) => op.type).join("+")}; consolidated text only`,
+      structuralCalls: counter.calls,
+    };
+  } finally {
+    await structural.close();
+    await textual.close();
+  }
+}
+
 /** One op on a fresh copy with a counting structural stub: the no-CIE-cold proof. */
 export async function runExplicitOperationCold(root: string, op: OperationItem): Promise<ColdOperationOutput> {
   const counter = { calls: 0 };

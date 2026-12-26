@@ -10,6 +10,7 @@ import {
   SEARCH_OPERATION_SIX,
   evaluateSearchOperationsSix,
   runExplicitOperationCold,
+  runExplicitOperationsCold,
 } from "../../../../benchmarks/retrieval/search-operations.ts";
 
 test("six-query mappings are deterministic, cover q01/q04/q09/q11/q14/q18, and validate", () => {
@@ -40,8 +41,8 @@ test("selector/discriminant validation refuses bad ops by field name", () => {
     [{ queries: [{ type: "symbol", name: "" }] }, /non-empty string/],
     [{ queries: [{ type: "symbol", name: "x", relations: ["flow"] }] }, /unsupported relation "flow"/],
     [
-      { queries: [{ type: "text", pattern: "a" }, { type: "glob", pattern: "b" }] },
-      /exactly one operation/,
+      { queries: Array.from({ length: 9 }, () => ({ type: "text", pattern: "a" })) },
+      /at most 8 operations/,
     ],
     [{ queries: [{ type: "text", pattern: "x" }], query: "y" }, /"query" is not allowed/],
     [{ bogus: 1 }, /"queries" is required|"bogus" is not allowed/],
@@ -53,19 +54,20 @@ test("selector/discriminant validation refuses bad ops by field name", () => {
 
 test("gate-on serialized schema/description bytes are measured exactly", () => {
   // Actual JSON of the registered tool parameters + description, UTF-8 bytes.
+  // T6a measured: multi-item (1-8) gate-on surface; gate-off bytes unchanged.
   assert.deepEqual(SEARCH_OPERATION_SCHEMA_BYTES, {
     gateOffSchemaBytes: 1959,
-    gateOnSchemaBytes: 2423,
+    gateOnSchemaBytes: 2447,
     gateOffDescriptionBytes: 1442,
-    gateOnDescriptionBytes: 749,
+    gateOnDescriptionBytes: 802,
   });
   assert.equal(
     SEARCH_OPERATION_SCHEMA_BYTES.gateOnSchemaBytes - SEARCH_OPERATION_SCHEMA_BYTES.gateOffSchemaBytes,
-    464,
+    488,
   );
   assert.equal(
     SEARCH_OPERATION_SCHEMA_BYTES.gateOnDescriptionBytes - SEARCH_OPERATION_SCHEMA_BYTES.gateOffDescriptionBytes,
-    -693,
+    -640,
   );
 });
 
@@ -82,6 +84,29 @@ test("text/glob/directory ops are CIE-cold: no structural call and no index crea
     assert.ok(dir.items.some((i) => i.file === "src/session/refresh.ts"), dir.text);
     assert.equal(dir.structuralCalls, 0);
     assert.equal(existsSync(join(fx.root, ".codegraph")), false, "no CIE index built");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("T6a multi text+glob+directory in one call: consolidated once, CIE-cold, measured bytes", async () => {
+  const fx = await materializeFixture();
+  try {
+    const multi = await runExplicitOperationsCold(fx.root, [
+      { type: "text", pattern: "retryBudget" },
+      { type: "glob", pattern: "src/session/*.ts" },
+      { type: "directory", path: "src/session" },
+    ]);
+    assert.equal(multi.structuralCalls, 0, "no structural lane, no CIE call");
+    assert.match(multi.text, /Q1/, multi.text);
+    assert.match(multi.text, /Q2/, multi.text);
+    assert.match(multi.text, /Q3/, multi.text);
+    assert.ok(multi.text.includes("src/session/refresh.ts"), multi.text);
+    // The session file is delivered once as evidence and once as a path entry per lane that
+    // named it — never as a fabricated range for the glob/directory lanes.
+    assert.doesNotMatch(multi.text, /src\/session\/refresh\.ts:\d+-\d+ \[Q2/, multi.text);
+    assert.equal(existsSync(join(fx.root, ".codegraph")), false, "multi text/glob/directory builds no CIE index");
+    console.log("T6a multi cold measurements:", JSON.stringify({ bytes: multi.bytes, estimatedTokens: multi.estimatedTokens, structuralCalls: multi.structuralCalls }));
   } finally {
     fx.cleanup();
   }

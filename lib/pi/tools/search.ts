@@ -49,7 +49,7 @@ import {
   type EvidenceIntent,
 } from "../../intelligence/intent/requested.ts";
 import { asksForTests, estimateRenderedTokens, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
-import { formatExploreResult } from "../../intelligence/retrieval/render.ts";
+import { formatExploreResult, renderItemLines } from "../../intelligence/retrieval/render.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import { validatedToolList } from "../host/capabilities.ts";
@@ -235,11 +235,15 @@ const SearchOperationItemSchema = Type.Object(
   { additionalProperties: false },
 );
 
+/** Maximum typed operations in one gate-on call (T6a shared planner context; 1 = the T5 surface). */
+export const SEARCH_OPERATIONS_MAX_QUERIES = 8;
+
 export const SearchOperationsInputSchema = Type.Object(
   {
     queries: Type.Array(SearchOperationItemSchema, {
       minItems: 1,
-      description: "Exactly one typed operation in this slice; multiple operations are refused until the batch planner (T6). Make separate calls for separate operations.",
+      maxItems: SEARCH_OPERATIONS_MAX_QUERIES,
+      description: "One to eight typed operations sharing one workspace/scope; results consolidate with per-query Q1.. attribution. A single item keeps the T5 output shape exactly.",
     }),
     scope: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: 'Restrict inside the resolved workspace, e.g. "src"; omit = all.' })),
     workdir: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "Target workspace/worktree resolved against the call cwd." })),
@@ -250,15 +254,15 @@ export type SearchOperationsInput = Static<typeof SearchOperationsInputSchema>;
 
 /** Gate-on description: name each operation and its one call form, at the decision point. */
 export const SEARCH_OPERATIONS_TOOL_DESCRIPTION =
-  "Typed search operations: pass exactly one queries item per call. " +
+  "Typed search operations: pass 1-8 queries items per call; multi-item calls share one workspace/scope and consolidate evidence once, tagged Q1, Q2, ... in order (single item unchanged). " +
   'text: search({queries:[{type:"text",pattern:"application/json"}]}) literal by default; regex:true for a regex pattern, ignoreCase/context/limit/offset/output_mode/include/exclude as named. ' +
   'glob: search({queries:[{type:"glob",pattern:"src/**/*.ts"}]}) lists matching file paths. ' +
   'directory: search({queries:[{type:"directory",path:"src"}]}) lists immediate entries only; directories end with /. ' +
   'symbol: search({queries:[{type:"symbol",name:"refreshSession",relations:["callers"]}]}) returns the verified definition and requested relations (callers/impact/tests/related). ' +
-  "scope/workdir restrict or target the search. Multiple queries items are refused in this slice: make separate calls.";
+  "scope/workdir restrict or target the whole call.";
 
 export const SEARCH_OPERATIONS_PROMPT_GUIDELINES: readonly string[] = [
-  "search typed operations: one queries item per call; text for matches, glob for paths, directory for immediate entries, symbol for definition/relations.",
+  "search typed operations: 1-8 queries items per call share one workspace/scope, evidence consolidated once with Q1.. tags; text for matches, glob for paths, directory for immediate entries, symbol for definition/relations.",
 ];
 
 const OPERATION_FIELDS: Readonly<Record<SearchOperationType, readonly string[]>> = {
@@ -279,7 +283,8 @@ const nonEmptyString = (value: unknown, field: string): string | undefined =>
 /**
  * Validates a gate-on operations input before any authorization, workspace, provider or read:
  * unknown root/item fields, cross-type fields, unsupported types/relations and bad values are
- * refused by name. Returns the first named refusal, or `undefined` when the input is usable.
+ * refused by name. Every item is validated (T6a: 1..SEARCH_OPERATIONS_MAX_QUERIES items share
+ * one planner context); the first named refusal wins. Returns `undefined` when usable.
  */
 export function validateSearchOperationsInput(raw: unknown): string | undefined {
   if (!isRecord(raw)) return `"queries" is required: pass exactly one typed operation`;
@@ -294,47 +299,55 @@ export function validateSearchOperationsInput(raw: unknown): string | undefined 
   }
   const queries = raw["queries"];
   if (!Array.isArray(queries) || queries.length === 0) {
-    return `"queries" must be a non-empty array with exactly one operation`;
+    return `"queries" must be a non-empty array of at most ${SEARCH_OPERATIONS_MAX_QUERIES} operations`;
   }
-  if (queries.length > 1) {
-    return `"queries" must contain exactly one operation in this slice; multiple operations are refused until the batch planner (T6) is implemented; make separate search calls`;
+  if (queries.length > SEARCH_OPERATIONS_MAX_QUERIES) {
+    return `"queries" must contain at most ${SEARCH_OPERATIONS_MAX_QUERIES} operations (got ${queries.length}); split the call`;
   }
-  const item = queries[0];
-  if (!isRecord(item)) return `"queries[0]" must be an object with a "type"`;
+  for (let index = 0; index < queries.length; index += 1) {
+    const error = validateSearchOperationItem(queries[index], index);
+    if (error !== undefined) return error;
+  }
+  return undefined;
+}
+
+function validateSearchOperationItem(item: unknown, index: number): string | undefined {
+  const at = `queries[${index}]`;
+  if (!isRecord(item)) return `"${at}" must be an object with a "type"`;
   const type = item["type"];
-  if (type === undefined) return `"queries[0].type" is required`;
+  if (type === undefined) return `"${at}.type" is required`;
   if (typeof type !== "string" || !(SEARCH_OPERATION_TYPES as readonly string[]).includes(type)) {
-    return `"queries[0].type" ${JSON.stringify(type)} is not an implemented operation; implemented types are ${SEARCH_OPERATION_TYPES.map((t) => `"${t}"`).join(", ")}`;
+    return `"${at}.type" ${JSON.stringify(type)} is not an implemented operation; implemented types are ${SEARCH_OPERATION_TYPES.map((t) => `"${t}"`).join(", ")}`;
   }
   const operationType = type as SearchOperationType;
   for (const key of Object.keys(item)) {
     if (!OPERATION_FIELDS[operationType].includes(key)) {
-      return `"queries[0].${key}" is not allowed for type "${operationType}"`;
+      return `"${at}.${key}" is not allowed for type "${operationType}"`;
     }
   }
   if (operationType === "text" || operationType === "glob") {
-    const error = nonEmptyString(item["pattern"], "queries[0].pattern");
-    if (error !== undefined) return item["pattern"] === undefined ? `"queries[0].pattern" is required` : error;
+    const error = nonEmptyString(item["pattern"], `${at}.pattern`);
+    if (error !== undefined) return item["pattern"] === undefined ? `"${at}.pattern" is required` : error;
   }
   if (operationType === "symbol") {
-    const error = nonEmptyString(item["name"], "queries[0].name");
-    if (error !== undefined) return item["name"] === undefined ? `"queries[0].name" is required` : error;
+    const error = nonEmptyString(item["name"], `${at}.name`);
+    if (error !== undefined) return item["name"] === undefined ? `"${at}.name" is required` : error;
   }
   if (operationType === "directory" && item["path"] !== undefined) {
-    const error = nonEmptyString(item["path"], "queries[0].path");
+    const error = nonEmptyString(item["path"], `${at}.path`);
     if (error !== undefined) return error;
   }
   if (operationType === "symbol" && item["relations"] !== undefined) {
     const relations = item["relations"];
     if (!Array.isArray(relations) || relations.length === 0) {
-      return `"queries[0].relations" must be a non-empty subset of ${SEARCH_SYMBOL_RELATIONS.map((r) => `"${r}"`).join(", ")}; omit it for a definition only`;
+      return `"${at}.relations" must be a non-empty subset of ${SEARCH_SYMBOL_RELATIONS.map((r) => `"${r}"`).join(", ")}; omit it for a definition only`;
     }
     const seen = new Set<string>();
     for (const relation of relations) {
       if (typeof relation !== "string" || !(SEARCH_SYMBOL_RELATIONS as readonly string[]).includes(relation)) {
-        return `"queries[0].relations" unsupported relation ${JSON.stringify(relation)}; supported relations are ${SEARCH_SYMBOL_RELATIONS.map((r) => `"${r}"`).join(", ")}`;
+        return `"${at}.relations" unsupported relation ${JSON.stringify(relation)}; supported relations are ${SEARCH_SYMBOL_RELATIONS.map((r) => `"${r}"`).join(", ")}`;
       }
-      if (seen.has(relation)) return `"queries[0].relations" duplicate relation "${relation}"`;
+      if (seen.has(relation)) return `"${at}.relations" duplicate relation "${relation}"`;
       seen.add(relation);
     }
   }
@@ -635,6 +648,22 @@ export interface SearchToolDetails {
   readonly intents?: readonly EvidenceIntent[];
   /** Set only when a structural call fell back, naming the matching that answered instead. */
   readonly fallback?: "text" | "path";
+  /**
+   * Set only for a multi-operation gate-on call (T6a): one entry per `queries[]` item, in
+   * order, with the lane outcome and found-vs-delivered block counts after consolidation.
+   */
+  readonly operations?: readonly MultiOperationDetail[];
+}
+
+/** Per-query outcome of one lane of a consolidated multi-operation call (T6a). */
+export interface MultiOperationDetail {
+  readonly queryId: string;
+  readonly type: SearchOperationType;
+  readonly mode: ConcreteSearchMode;
+  readonly outcome: "found" | "empty" | "error";
+  readonly found: number;
+  readonly delivered: number;
+  readonly isError?: boolean;
 }
 
 /** The `<tools>` prompt section is built from this snippet alone; one line, naming the jobs. */
@@ -974,6 +1003,20 @@ interface SearchOutcome {
   readonly structured?: ExploreResult;
 }
 
+/**
+ * The one planner context a multi-operation call resolves once (T6a): authorization plan,
+ * workspace, authorized roots and validated scope, shared by every lane instead of each lane
+ * re-resolving them. Absent on the shipped single-query path, which resolves its own as before.
+ */
+interface SharedSearchContext {
+  readonly plan: ExplorePlan;
+  readonly workspace: WorkspaceIdentity;
+  readonly authorizedScope: AuthorizedScope;
+  readonly scopePath?: string;
+  readonly scopeRoot?: string;
+  readonly scopeIsFile: boolean;
+}
+
 export function deniedStructured(query: string, scope: string | undefined, denial: ExploreDenial, deadlineMs: number): ExploreResult {
   return {
     outcome: "denied",
@@ -1096,6 +1139,347 @@ function regexLiteralHint(query: string, regex: boolean | undefined): string {
 /* The tool                                                                    */
 /* -------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------- */
+/* Multi-operation consolidation (T6a, gate-on only)                          */
+/* -------------------------------------------------------------------------- */
+
+/** One lane of a multi-operation call: the shipped per-item outcome, kept intact for attribution. */
+interface OperationLaneOutcome {
+  readonly index: number;
+  readonly queryId: string;
+  readonly type: SearchOperationType;
+  readonly label: string;
+  readonly mode: ConcreteSearchMode;
+  outcome: SearchOutcome;
+}
+
+/**
+ * One consolidated evidence block: a merged line range in one file, or one path-only entry
+ * (glob/directory/files_with_matches — never a fabricated line range). Ranges merge only
+ * within the same path (one shared snapshot per call, so one version); distinct paths never
+ * merge, even when their bytes are identical.
+ */
+interface ConsolidatedBlock {
+  readonly path: string;
+  start?: number;
+  end?: number;
+  readonly lines: string[];
+  readonly lineSet: Set<string>;
+  readonly symbols: Set<string>;
+  readonly queryIds: Set<number>;
+  protectedAnchor: boolean;
+  readonly order: number;
+}
+
+interface LaneEvidence {
+  readonly blocks: ConsolidatedBlock[];
+  readonly notes: string[];
+  readonly countNote?: string;
+  readonly errorDetail?: string;
+}
+
+function addEvidenceLine(block: ConsolidatedBlock, line: string): void {
+  if (block.lineSet.has(line)) return;
+  block.lineSet.add(line);
+  block.lines.push(line);
+}
+
+/**
+ * Extracts one lane's evidence into shared blocks. Structural lanes contribute their typed
+ * items (rendered with the shipped per-item renderer); text/path lanes contribute their
+ * rendered match/path lines. Overlapping or adjacent ranges in the same path union into one
+ * block carrying every contributing query id; error lanes contribute no evidence.
+ */
+function extractLaneEvidence(lane: OperationLaneOutcome, blocks: ConsolidatedBlock[]): LaneEvidence {
+  const notes: string[] = [];
+  const addBlock = (
+    path: string,
+    range: { readonly start: number; readonly end: number } | undefined,
+    lines: readonly string[],
+    symbols: readonly string[],
+    protectedAnchor: boolean,
+  ): void => {
+    let block: ConsolidatedBlock | undefined;
+    if (range !== undefined) {
+      // Union every block this range overlaps or touches: a bridging range must merge
+      // the blocks it joins, not duplicate the shared lines under both.
+      {
+        const touched = blocks.filter((b) => b.path === path && b.start !== undefined && range.start <= (b.end ?? 0) + 1 && b.start - 1 <= range.end);
+        block = touched[0];
+        for (const other of touched.slice(1)) {
+          for (const line of other.lines) addEvidenceLine(block!, line);
+          for (const symbol of other.symbols) block!.symbols.add(symbol);
+          for (const qi of other.queryIds) block!.queryIds.add(qi);
+          block!.protectedAnchor = block!.protectedAnchor || other.protectedAnchor;
+          block!.start = Math.min(block!.start!, other.start!);
+          block!.end = Math.max(block!.end!, other.end!);
+          blocks.splice(blocks.indexOf(other), 1);
+        }
+      }
+    } else {
+      block = blocks.find((b) => b.path === path && b.start === undefined);
+    }
+    if (block === undefined) {
+      block = {
+        path,
+        ...(range === undefined ? {} : { start: range.start, end: range.end }),
+        lines: [], lineSet: new Set(), symbols: new Set(), queryIds: new Set(),
+        protectedAnchor: false, order: blocks.length,
+      };
+      blocks.push(block);
+    }
+    if (range !== undefined) {
+      block.start = Math.min(block.start ?? range.start, range.start);
+      block.end = Math.max(block.end ?? range.end, range.end);
+    }
+    for (const line of lines) addEvidenceLine(block, line);
+    for (const symbol of symbols) block.symbols.add(symbol);
+    block.queryIds.add(lane.index);
+    block.protectedAnchor = block.protectedAnchor || protectedAnchor;
+  };
+
+  const outcome = lane.outcome;
+  if (outcome.isError === true) {
+    const detail = outcome.text.split("\n").find((line) => /^(?:Error:|Denied:)/.test(line))
+      ?? outcome.text.split("\n").slice(1).find((line) => line.trim().length > 0);
+    return { blocks, notes, ...(detail === undefined ? {} : { errorDetail: detail }) };
+  }
+
+  let countNote: string | undefined;
+  if (outcome.structured !== undefined) {
+    const structured = outcome.structured;
+    for (const limit of structured.coverage.limits) notes.push(limit);
+    for (const unresolved of structured.coverage.unresolved) notes.push(`unresolved: ${unresolved}`);
+    notes.push(`completeness: ${structured.coverage.completeness}`);
+    for (const group of structured.groups) {
+      for (const item of group.items) {
+        addBlock(
+          item.relativePath,
+          { start: item.startLine, end: item.endLine },
+          renderItemLines(group, item, new Set()),
+          [item.symbol, item.relatedSymbol].filter((v): v is string => v !== undefined),
+          lane.type === "symbol",
+        );
+      }
+    }
+    return { blocks, notes };
+  }
+
+  const bodyLines = outcome.text.split("\n").slice(1);
+  for (const rawLine of bodyLines) {
+    const line = rawLine.replace(/\r$/, "");
+    if (line === "--" || line === "") continue;
+    if (line.startsWith("[search:") || line.startsWith("Stop:") || line.startsWith("[search hint:")) {
+      if (!notes.includes(line)) notes.push(line);
+      continue;
+    }
+    if (/^(?:No matches found|No files found|No entries found)/.test(line)) {
+      if (!notes.includes(line)) notes.push(line);
+      continue;
+    }
+    const countTotal = /^count: (\d+)$/.exec(line);
+    if (countTotal !== null) { countNote = line; continue; }
+    const perFileCount = /^(.+): (\d+)$/.exec(line);
+    const ranged = /^(.+?)[:-](\d+)[:-](?: (.*))?$/.exec(line);
+    if (ranged !== null && perFileCount === null) {
+      const [, path, lineNo] = ranged;
+      const n = Number(lineNo);
+      addBlock(path!, { start: n, end: n }, [line], [], false);
+      continue;
+    }
+    // Path-only entries (glob/directory listings, files_with_matches, per-file counts):
+    // rendered as the bare path, never with an invented line range.
+    addBlock(line, undefined, [], [], false);
+  }
+  return { blocks, notes, ...(countNote === undefined ? {} : { countNote }) };
+}
+
+const queryTag = (block: ConsolidatedBlock): string =>
+  [...block.queryIds].sort((a, b) => a - b).map((i) => `Q${i + 1}`).join(",");
+
+const blockPointer = (block: ConsolidatedBlock): string => {
+  const range = block.start === undefined ? "" : `:${block.start}-${block.end}`;
+  const symbols = block.symbols.size > 0 ? ` symbols: ${[...block.symbols].sort().join(", ")}` : "";
+  return `${block.path}${range} [${queryTag(block)}]${symbols}`;
+};
+
+function renderConsolidatedBlock(block: ConsolidatedBlock, trimmedLines?: number): string {
+  if (block.start === undefined) return block.path;
+  const symbols = block.symbols.size > 0 ? ` [symbols: ${[...block.symbols].sort().join(", ")}]` : "";
+  const anchor = block.protectedAnchor ? " [anchor]" : "";
+  const header = `${block.path}:${block.start}-${block.end} [${queryTag(block)}]${symbols}${anchor}`;
+  const shown = trimmedLines === undefined ? block.lines : block.lines.slice(0, trimmedLines);
+  const lines = [header, ...shown.map((line) => `  ${line}`)];
+  if (trimmedLines !== undefined && trimmedLines < block.lines.length) {
+    lines.push(`  [search: elided ${block.lines.length - trimmedLines} lines in ${block.path}:${block.start}-${block.end} (symbols: ${[...block.symbols].sort().join(", ") || "none"}); budget cliff — read that range for the rest]`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Deterministic multi-query presentation (T6a): hybrid file/evidence grouping (blocks sorted
+ * by path then range, paths without fabricated ranges listed bare), per-query status lines
+ * preserving outcome/coverage/limits and found-vs-delivered counts, and a hard token envelope
+ * (the shipped `maxModelTokens`) allocated by simple rules — protected symbol anchors first,
+ * then a one-block floor per query, then round-robin by query order (leftover from short
+ * queries redistributes to later blocks of the others in the next rounds). A block that does
+ * not fit is cliffed to a named pointer; an oversized floor/anchor block is trimmed at line
+ * boundaries with a gap marker naming the elided lines/symbols. Nothing disappears silently:
+ * every query id is named and every undelivered block keeps its pointer.
+ */
+function consolidateOperationLanes(
+  lanes: readonly OperationLaneOutcome[],
+  envelopeTokens: number,
+): { text: string; operations: MultiOperationDetail[] } {
+  const blocks: ConsolidatedBlock[] = [];
+  const laneNotes: string[][] = [];
+  const laneCountNotes: string[] = [];
+  const laneErrors: string[] = [];
+  for (const lane of lanes) {
+    const evidence = extractLaneEvidence(lane, blocks);
+    laneNotes.push(evidence.notes);
+    laneCountNotes.push(evidence.countNote ?? "");
+    laneErrors.push(evidence.errorDetail ?? "");
+  }
+  const foundByQuery = lanes.map((lane) => blocks.filter((b) => b.queryIds.has(lane.index)).length);
+  const outcomeOf = (lane: OperationLaneOutcome, qi: number): MultiOperationDetail["outcome"] => {
+    if (lane.outcome.isError === true) return "error";
+    const structuredOutcome = lane.outcome.structured?.outcome;
+    if (structuredOutcome === "denied" || structuredOutcome === "error" || structuredOutcome === "timeout" || structuredOutcome === "cancelled") return "error";
+    return foundByQuery[qi]! > 0 || laneCountNotes[qi] !== "" ? "found" : "empty";
+  };
+
+  const header = `[search: operations queries=${lanes.length}]`;
+  const statusLine = (lane: OperationLaneOutcome, qi: number, delivered: number): string => {
+    const notes = laneNotes[qi] ?? [];
+    const bits = [
+      `Q${qi + 1} ${lane.type} ${lane.label}: outcome=${outcomeOf(lane, qi)} found=${foundByQuery[qi]} delivered=${delivered}`,
+      ...(laneCountNotes[qi] === "" ? [] : [laneCountNotes[qi]!]),
+      ...(laneErrors[qi] === "" ? [] : [laneErrors[qi]!]),
+      ...(notes.length === 0 ? [] : [`coverage/limits: ${notes.map((n) => n.slice(0, 200)).join("; ")}`]),
+    ];
+    return bits.join(" ");
+  };
+
+  const delivered = new Set<ConsolidatedBlock>();
+  const deliveryOrder: ConsolidatedBlock[] = [];
+  const deliveredTrimmed = new Map<ConsolidatedBlock, number>();
+  const cliffed = new Set<ConsolidatedBlock>();
+  const pointerCost = (block: ConsolidatedBlock): number => estimateRenderedTokens(`${blockPointer(block)}\n`);
+  const fullCost = (block: ConsolidatedBlock): number => estimateRenderedTokens(`${renderConsolidatedBlock(block)}\n`);
+
+  const skeleton = [
+    header,
+    ...lanes.map((lane, qi) => statusLine(lane, qi, 0)),
+    ...(blocks.some((b) => b.start !== undefined) ? ["Evidence:"] : []),
+    ...(blocks.some((b) => b.start === undefined) ? ["Paths:"] : []),
+    ...(blocks.length > 0 ? [`Elided by budget (${blocks.length}):`, ...blocks.map(blockPointer)] : []),
+    `[search: budget: envelope ${envelopeTokens} estimated tokens; delivered 0 of ${blocks.length} blocks]`,
+  ].join("\n");
+  let remaining = Math.max(0, envelopeTokens - estimateRenderedTokens(skeleton));
+
+  const tryDeliver = (block: ConsolidatedBlock, floor: boolean): boolean => {
+    if (delivered.has(block) || cliffed.has(block)) return false;
+    const gain = fullCost(block) - pointerCost(block);
+    if (gain <= remaining) {
+      delivered.add(block);
+      deliveryOrder.push(block);
+      remaining -= gain;
+      return true;
+    }
+    if (floor || block.protectedAnchor) {
+      // Trim this oversized floor/anchor block at line boundaries within what remains.
+      for (let keep = block.lines.length - 1; keep >= 0; keep -= 1) {
+        const cost = estimateRenderedTokens(`${renderConsolidatedBlock(block, keep)}\n`) - pointerCost(block);
+        if (cost <= remaining) {
+          delivered.add(block);
+          deliveryOrder.push(block);
+          deliveredTrimmed.set(block, keep);
+          remaining -= cost;
+          return true;
+        }
+      }
+    }
+    cliffed.add(block);
+    return false;
+  };
+
+  // 1) Protected explicit anchors (symbol lanes), in first-seen order.
+  for (const block of blocks) {
+    if (block.protectedAnchor) tryDeliver(block, true);
+  }
+  // 2) One-block floor per query so no query silently disappears.
+  lanes.forEach((lane, qi) => {
+    const first = blocks.find((b) => b.queryIds.has(qi));
+    if (first !== undefined) tryDeliver(first, true);
+    void lane;
+  });
+  // 3) Round-robin remainder in query order; unspent shares flow to later queries' blocks.
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (let qi = 0; qi < lanes.length; qi += 1) {
+      const next = blocks.find((b) => b.queryIds.has(qi) && !delivered.has(b) && !cliffed.has(b));
+      if (next !== undefined && tryDeliver(next, false)) progress = true;
+    }
+  }
+
+  const renderOrder = [...blocks].sort((a, b) => {
+    if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+    const aStart = a.start ?? Number.POSITIVE_INFINITY;
+    const bStart = b.start ?? Number.POSITIVE_INFINITY;
+    return aStart - bStart || a.order - b.order;
+  });
+  const renderAll = (): string => {
+    const byQuery = lanes.map((_, qi) => blocks.filter((b) => b.queryIds.has(qi) && delivered.has(b)).length);
+    const rangedDelivered = renderOrder.filter((b) => b.start !== undefined && delivered.has(b));
+    const pathDelivered = renderOrder.filter((b) => b.start === undefined && delivered.has(b));
+    const elidedNow = renderOrder.filter((b) => !delivered.has(b));
+    const sections: string[] = [
+      header,
+      ...lanes.map((lane, qi) => statusLine(lane, qi, byQuery[qi] ?? 0)),
+    ];
+    if (rangedDelivered.length > 0) {
+      sections.push("Evidence:", ...rangedDelivered.map((b) => renderConsolidatedBlock(b, deliveredTrimmed.get(b))));
+    }
+    if (pathDelivered.length > 0) {
+      sections.push("Paths:", ...pathDelivered.map((b) => `${b.path} [${queryTag(b)}]`));
+    }
+    if (elidedNow.length > 0) {
+      sections.push(`Elided by budget (${elidedNow.length}):`, ...elidedNow.map(blockPointer));
+    }
+    sections.push(`[search: budget: envelope ${envelopeTokens} estimated tokens; delivered ${delivered.size} of ${blocks.length} blocks${elidedNow.length === 0 ? "" : "; elided blocks keep named pointers above"}]`);
+    return sections.join("\n");
+  };
+  // Final hard-envelope pass: per-piece estimates can drift a few tokens from the whole-text
+  // estimate, so cliff the lowest-priority delivered blocks (latest first, anchors last) to
+  // their named pointers until the exact rendered text fits the envelope.
+  let text = renderAll();
+  while (estimateRenderedTokens(text) > envelopeTokens && deliveryOrder.length > 0) {
+    let victimIndex = -1;
+    for (let k = deliveryOrder.length - 1; k >= 0; k -= 1) {
+      if (!deliveryOrder[k]!.protectedAnchor) { victimIndex = k; break; }
+    }
+    if (victimIndex === -1) victimIndex = deliveryOrder.length - 1;
+    const [victim] = deliveryOrder.splice(victimIndex, 1);
+    delivered.delete(victim!);
+    deliveredTrimmed.delete(victim!);
+    cliffed.add(victim!);
+    text = renderAll();
+  }
+  const deliveredByQuery = lanes.map((_, qi) => blocks.filter((b) => b.queryIds.has(qi) && delivered.has(b)).length);
+  const operations: MultiOperationDetail[] = lanes.map((lane, qi) => ({
+    queryId: lane.queryId,
+    type: lane.type,
+    mode: lane.mode,
+    outcome: outcomeOf(lane, qi),
+    found: foundByQuery[qi] ?? 0,
+    delivered: deliveredByQuery[qi] ?? 0,
+    ...(lane.outcome.isError === true ? { isError: true } : {}),
+  }));
+  return { text, operations };
+}
+
 export function createSearchTool(
   deps: SearchToolDeps,
 ): ToolDefinition<typeof SearchInputSchema, SearchToolDetails> {
@@ -1153,14 +1537,31 @@ export function createSearchTool(
     ctx: unknown,
     intents: readonly EvidenceIntent[],
     runOpts?: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean },
+    shared?: SharedSearchContext,
   ): Promise<SearchOutcome> {
     // A multi-intent query appends its canonical intents to the route header; a single-intent
     // query keeps the shipped header byte-identical.
     const header =
       intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
+    const toolContext = ctx as ToolSessionContext | undefined;
+    let plan: ExplorePlan;
+    let workspace: WorkspaceIdentity;
+    let authorizedScope: AuthorizedScope;
+    let scopePath: string | undefined;
+    let scopeRoot: string | undefined;
+    let scopeIsFile = false;
+    if (shared !== undefined) {
+      // T6a multi-operation lane: the planner context was resolved once for the whole call.
+      plan = shared.plan;
+      workspace = shared.workspace;
+      authorizedScope = shared.authorizedScope;
+      scopePath = shared.scopePath;
+      scopeRoot = shared.scopeRoot;
+      scopeIsFile = shared.scopeIsFile;
+    } else {
     // The authorization snapshot is taken exactly once, before the workspace and before every
     // provider or host tool, so a session change during the call cannot widen what it uses.
-    const plan = resolveSearchPlan(deps);
+    plan = resolveSearchPlan(deps);
     if (plan.status === "denied" || !plan.tools.includes(SEARCH_TOOL_NAME)) {
       const denial = plan.status === "denied" ? plan.denial : {
         code: "tool-inactive",
@@ -1175,7 +1576,6 @@ export function createSearchTool(
         structured: priced.structured,
       };
     }
-    const toolContext = ctx as ToolSessionContext | undefined;
     const cwd = toolContext?.cwd;
     if (cwd === undefined || cwd.length === 0) {
       return {
@@ -1197,8 +1597,8 @@ export function createSearchTool(
         isError: true,
       };
     }
-    const workspace = resolution.workspace;
-    const authorizedScope = {
+    workspace = resolution.workspace;
+    authorizedScope = {
       readRoots: [workspace.root],
       allowedTools: [...plan.tools],
       policyVersion: `search:${SEARCH_TOOL_NAME}`,
@@ -1206,8 +1606,6 @@ export function createSearchTool(
 
     // A caller scope is validated against the canonical read roots — `..`, absolute escapes and
     // symlink escapes are refused — and only its workspace-relative form is ever handed on.
-    let scopePath: string | undefined;
-    let scopeRoot: string | undefined;
     if (params.scope !== undefined) {
       const guarded = await resolveReadablePath(authorizedScope, workspace, params.scope);
       if (guarded.status === "denied") {
@@ -1227,8 +1625,19 @@ export function createSearchTool(
       scopePath = guarded.relativePath === "" ? undefined : guarded.relativePath;
       scopeRoot = guarded.realPath;
     }
-    const scopeIsFile =
+    scopeIsFile =
       scopeRoot !== undefined && (await stat(scopeRoot).catch(() => undefined))?.isFile() === true;
+    }
+
+    if (plan.status === "denied") {
+      // Unreachable: a shared context is only built from an authorized plan, and the
+      // per-call branch above returns on denial before reaching here.
+      return {
+        text: appendStop(`${header}\nDenied: ${plan.denial.reason}`, STOP_DENIED_LINE),
+        details: { mode },
+        isError: true,
+      };
+    }
 
     // Include/exclude patterns are validated against the authorized roots before anything runs:
     // a pattern whose literal prefix escapes (including through a symlink) is refused by name.
@@ -2022,6 +2431,65 @@ export function createSearchTool(
   const operationsOn = deps.searchOperations === true;
 
   /**
+   * Resolves the one planner context a multi-operation call shares (T6a): the authorization
+   * snapshot, workspace and validated scope, exactly as `run` resolves them per single call —
+   * but once for the whole call, before any lane reaches a provider. A failure here denies or
+   * errors every lane by name and reaches no provider.
+   */
+  async function resolveSharedContext(
+    input: { readonly scope?: string; readonly workdir?: string },
+    ctx: unknown,
+  ): Promise<{ readonly status: "ok"; readonly shared: SharedSearchContext } | { readonly status: "failed"; readonly kind: "denied" | "error"; readonly detail: string }> {
+    const plan = resolveSearchPlan(deps);
+    if (plan.status === "denied" || !plan.tools.includes(SEARCH_TOOL_NAME)) {
+      const denial = plan.status === "denied" ? plan.denial : {
+        code: "tool-inactive",
+        reason: "search is not active in the host's tool selection",
+      };
+      return { status: "failed", kind: "denied", detail: `Denied: ${denial.reason}` };
+    }
+    const toolContext = ctx as ToolSessionContext | undefined;
+    const cwd = toolContext?.cwd;
+    if (cwd === undefined || cwd.length === 0) {
+      return { status: "failed", kind: "error", detail: "Error: the host did not provide a working directory" };
+    }
+    const workdir = input.workdir;
+    const searchDirectory = workdir === undefined ? cwd : isAbsolute(workdir) ? workdir : resolve(cwd, workdir);
+    const resolveTarget = workdir === undefined
+      ? deps.resolveWorkspace
+      : (deps.resolveWorkspaceFresh ?? deps.resolveWorkspace);
+    const resolution = await resolveTarget(searchDirectory);
+    if (resolution.status !== "resolved") {
+      return { status: "failed", kind: "error", detail: `Error: the workspace of ${workdir ?? cwd} cannot be resolved (${resolution.reason}): ${resolution.detail}` };
+    }
+    const workspace = resolution.workspace;
+    const authorizedScope: AuthorizedScope = {
+      readRoots: [workspace.root],
+      allowedTools: [...plan.tools],
+      policyVersion: `search:${SEARCH_TOOL_NAME}`,
+    };
+    let scopePath: string | undefined;
+    let scopeRoot: string | undefined;
+    if (input.scope !== undefined) {
+      const guarded = await resolveReadablePath(authorizedScope, workspace, input.scope);
+      if (guarded.status === "denied") {
+        return { status: "failed", kind: "denied", detail: `Denied: scope "${input.scope}" is not readable (${guarded.detail})` };
+      }
+      scopePath = guarded.relativePath === "" ? undefined : guarded.relativePath;
+      scopeRoot = guarded.realPath;
+    }
+    const scopeIsFile = scopeRoot !== undefined && (await stat(scopeRoot).catch(() => undefined))?.isFile() === true;
+    return {
+      status: "ok",
+      shared: {
+        plan, workspace, authorizedScope, scopeIsFile,
+        ...(scopePath === undefined ? {} : { scopePath }),
+        ...(scopeRoot === undefined ? {} : { scopeRoot }),
+      },
+    };
+  }
+
+  /**
    * Gate-on execution: validate first (no authorization/workspace/provider is consulted for a
    * refused input), then translate the single typed operation onto the shipped routes with a
    * forced mode — text never degrades to structural auto-routing, glob/directory take the
@@ -2049,58 +2517,141 @@ export function createSearchTool(
     }
     const input = rawParams as { queries: Array<Record<string, unknown>>; scope?: string; workdir?: string };
     const item = input.queries[0]!;
-    const type = item["type"] as SearchOperationType;
     const shared = {
       ...(input.scope === undefined ? {} : { scope: input.scope }),
       ...(input.workdir === undefined ? {} : { workdir: input.workdir }),
     };
-    const pick = <K extends string>(keys: readonly K[]): Partial<Record<K, unknown>> => {
-      const out: Partial<Record<K, unknown>> = {};
-      for (const key of keys) if (item[key] !== undefined) out[key] = item[key];
-      return out;
-    };
-    let params: SearchInput;
-    let mode: ConcreteSearchMode;
-    let intents: readonly EvidenceIntent[] = [];
-    let runOpts: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean } | undefined;
-    if (type === "text") {
-      mode = "text";
-      params = { query: item["pattern"] as string, ...shared, ...pick(["regex", "ignoreCase", "context", "limit", "offset", "output_mode", "include", "exclude"] as const) } as SearchInput;
-    } else if (type === "glob") {
-      mode = "path";
-      params = { query: item["pattern"] as string, ...shared, ...pick(["include", "exclude", "limit", "offset"] as const) } as SearchInput;
-    } else if (type === "directory") {
-      mode = "path";
-      params = { query: (item["path"] as string | undefined) ?? ".", ...shared, ...pick(["include", "exclude", "limit", "offset"] as const) } as SearchInput;
-      runOpts = { directoryListing: true };
-    } else {
-      const relations = ((item["relations"] as string[] | undefined) ?? []) as SearchSymbolRelation[];
-      intents = EVIDENCE_INTENTS.filter((candidate) => relations.includes(candidate as SearchSymbolRelation)) as EvidenceIntent[];
-      mode = relations.includes("tests") ? "tests" : relations.includes("callers") ? "callers" : relations.includes("impact") ? "impact" : relations.includes("related") ? "related" : "symbol";
-      // A tests relation must carry the same tests-demand semantics as the query-first
-      // "which tests cover X?" question: a bare-name query is a structural definition
-      // lookup, so the pipeline skips textual search once the definition answers and
-      // the only reachable test evidence is the test file's import line. Phrasing the
-      // ask (as callers/impact already do via `structuralQueryFor`) reaches the calls
-      // inside test blocks; multiple relations still travel as `intents` above.
-      const name = item["name"] as string;
-      params = { query: relations.includes("tests") ? `which tests cover ${name}?` : name, ...shared } as SearchInput;
-      runOpts = { suppressStructuralFallback: true };
-    }
-    const withIntents = (details: SearchToolDetails): SearchToolDetails => intents.length > 1 ? { ...details, intents } : details;
-    try {
-      const outcome = await run(toolCallId, params, mode, signal ?? toolContext?.signal, ctx, intents, runOpts);
-      return {
-        content: [{ type: "text", text: outcome.text }],
-        details: withIntents(outcome.details),
-        ...(outcome.structured === undefined ? {} : { structuredContent: outcome.structured }),
-        ...(outcome.isError === true ? { isError: true } : {}),
+    const laneSpec = (laneItem: Record<string, unknown>): {
+      readonly params: SearchInput;
+      readonly mode: ConcreteSearchMode;
+      readonly intents: readonly EvidenceIntent[];
+      readonly runOpts?: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean };
+    } => {
+      const pick = <K extends string>(keys: readonly K[]): Partial<Record<K, unknown>> => {
+        const out: Partial<Record<K, unknown>> = {};
+        for (const key of keys) if (laneItem[key] !== undefined) out[key] = laneItem[key];
+        return out;
       };
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      const header = intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
-      return errorResult(`${header}\nError: ${detail}\n${STOP_ERROR_LINE}`, mode);
+      const laneType = laneItem["type"] as SearchOperationType;
+      let params: SearchInput;
+      let mode: ConcreteSearchMode;
+      let intents: readonly EvidenceIntent[] = [];
+      let runOpts: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean } | undefined;
+      if (laneType === "text") {
+        mode = "text";
+        params = { query: laneItem["pattern"] as string, ...shared, ...pick(["regex", "ignoreCase", "context", "limit", "offset", "output_mode", "include", "exclude"] as const) } as SearchInput;
+      } else if (laneType === "glob") {
+        mode = "path";
+        params = { query: laneItem["pattern"] as string, ...shared, ...pick(["include", "exclude", "limit", "offset"] as const) } as SearchInput;
+      } else if (laneType === "directory") {
+        mode = "path";
+        params = { query: (laneItem["path"] as string | undefined) ?? ".", ...shared, ...pick(["include", "exclude", "limit", "offset"] as const) } as SearchInput;
+        runOpts = { directoryListing: true };
+      } else {
+        const relations = ((laneItem["relations"] as string[] | undefined) ?? []) as SearchSymbolRelation[];
+        intents = EVIDENCE_INTENTS.filter((candidate) => relations.includes(candidate as SearchSymbolRelation)) as EvidenceIntent[];
+        mode = relations.includes("tests") ? "tests" : relations.includes("callers") ? "callers" : relations.includes("impact") ? "impact" : relations.includes("related") ? "related" : "symbol";
+        // A tests relation must carry the same tests-demand semantics as the query-first
+        // "which tests cover X?" question: a bare-name query is a structural definition
+        // lookup, so the pipeline skips textual search once the definition answers and
+        // the only reachable test evidence is the test file's import line. Phrasing the
+        // ask (as callers/impact already do via `structuralQueryFor`) reaches the calls
+        // inside test blocks; multiple relations still travel as `intents` above.
+        const name = laneItem["name"] as string;
+        params = { query: relations.includes("tests") ? `which tests cover ${name}?` : name, ...shared } as SearchInput;
+        runOpts = { suppressStructuralFallback: true };
+      }
+      return { params, mode, intents, ...(runOpts === undefined ? {} : { runOpts }) };
+    };
+    const laneLabel = (laneItem: Record<string, unknown>): string => {
+      const laneType = laneItem["type"] as SearchOperationType;
+      if (laneType === "symbol") {
+        const relations = laneItem["relations"] as string[] | undefined;
+        const name = JSON.stringify(laneItem["name"] as string);
+        return relations === undefined ? name : `${name} relations:${relations.join("+")}`;
+      }
+      if (laneType === "directory") return JSON.stringify((laneItem["path"] as string | undefined) ?? ".");
+      return JSON.stringify(laneItem["pattern"] as string);
+    };
+    const withIntentsFor = (details: SearchToolDetails, laneIntents: readonly EvidenceIntent[]): SearchToolDetails =>
+      laneIntents.length > 1 ? { ...details, intents: laneIntents } : details;
+
+    if (input.queries.length === 1) {
+      const { params, mode, intents, runOpts } = laneSpec(item);
+      try {
+        const outcome = await run(toolCallId, params, mode, signal ?? toolContext?.signal, ctx, intents, runOpts);
+        return {
+          content: [{ type: "text", text: outcome.text }],
+          details: withIntentsFor(outcome.details, intents),
+          ...(outcome.structured === undefined ? {} : { structuredContent: outcome.structured }),
+          ...(outcome.isError === true ? { isError: true } : {}),
+        };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const header = intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
+        return errorResult(`${header}\nError: ${detail}\n${STOP_ERROR_LINE}`, mode);
+      }
     }
+
+    // T6a multi-operation call: one shared planner context, lanes executed against it with
+    // isolated per-query outcomes, then one consolidated deterministic presentation.
+    const sharedContext = await resolveSharedContext(input, ctx);
+    if (sharedContext.status === "failed") {
+      const stop = sharedContext.kind === "denied" ? STOP_DENIED_LINE : STOP_ERROR_LINE;
+      const lines = [
+        `[search: operations queries=${input.queries.length}]`,
+        ...input.queries.map((laneItem, index) =>
+          `Q${index + 1} ${laneItem["type"] as string} ${laneLabel(laneItem)}: outcome=error found=0 delivered=0 ${sharedContext.detail}`),
+        appendStop("", stop),
+      ];
+      return {
+        content: [{ type: "text", text: lines.filter((line) => line !== "").join("\n") }],
+        details: {
+          mode: laneSpec(input.queries[0]!).mode,
+          operations: input.queries.map((laneItem, index) => ({
+            queryId: `Q${index + 1}`,
+            type: laneItem["type"] as SearchOperationType,
+            mode: laneSpec(laneItem).mode,
+            outcome: "error" as const,
+            found: 0,
+            delivered: 0,
+            isError: true,
+          })),
+        },
+        isError: true,
+      };
+    }
+    const lanes: OperationLaneOutcome[] = await Promise.all(input.queries.map(async (laneItem, index) => {
+      const spec = laneSpec(laneItem);
+      let outcome: SearchOutcome;
+      try {
+        outcome = await run(toolCallId, spec.params, spec.mode, signal ?? toolContext?.signal, ctx, spec.intents, spec.runOpts, sharedContext.shared);
+        outcome = { ...outcome, details: withIntentsFor(outcome.details, spec.intents) };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const header = spec.intents.length > 1 ? `[search: mode=${spec.mode} intents=${spec.intents.join("+")}]` : `[search: mode=${spec.mode}]`;
+        outcome = {
+          text: `${header}\nError: ${detail}\n${STOP_ERROR_LINE}`,
+          details: withIntentsFor({ mode: spec.mode }, spec.intents),
+          isError: true,
+        };
+      }
+      return {
+        index,
+        queryId: `Q${index + 1}`,
+        type: laneItem["type"] as SearchOperationType,
+        label: laneLabel(laneItem),
+        mode: spec.mode,
+        outcome,
+      };
+    }));
+    const consolidated = consolidateOperationLanes(lanes, budgets.maxModelTokens);
+    return {
+      content: [{ type: "text", text: consolidated.text }],
+      details: { mode: lanes[0]!.mode, operations: consolidated.operations },
+      ...(lanes.every((lane) => lane.outcome.isError === true) ? { isError: true } : {}),
+    };
+
   }
 
 
