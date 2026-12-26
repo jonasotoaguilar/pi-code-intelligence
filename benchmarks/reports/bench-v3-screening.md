@@ -183,3 +183,109 @@ in 14 cells), still costs +13% overall and +52% on the tooling suite, so E16
 (standing-prefix reduction) and the search-adoption question must be measured
 before any surface variant can show a net win. These numbers are
 **1 repetition, screening only — not promotion evidence**.
+
+---
+
+# Bench V3 — prefix diet (E16) screening: A vs S after standing-prefix trim
+
+Screening only, same protocol as the baseline above: 1 repetition per arm per
+task, paired, same suites/arms/model/thinking/reps/budget rules
+(`opencode-go/deepseek-v4.1-flash`, `high`, `--max-attempts 21`,
+`--budget-usd 0.50` per suite, counterbalanced, seed from runner). This section
+does not rewrite the baseline; it compares against it. **1 repetition cannot
+promote, confirm, or give a non-inferiority verdict (S32/S34)** — it can only
+show whether the prefix shrank and whether cost moved in the expected direction.
+
+## Change under test (one isolated variable)
+
+Semantic-preserving rewrites of tool descriptions, prompt guidelines/snippets,
+and schema property descriptions only — no schema property added/removed/renamed,
+no handler behaviour change. Largest contributors first (search, rewrite, edit).
+Kept verbatim in substance: the edit `edits[]` item forms (text/lines/symbol,
+one form per item, `replace_all` per text item), the search routing rules
+(shape-routed literal/glob/identifier/whole-question, quoted=literal,
+scope/workdir restrict, same-anchor combined query, structural extras), the
+rewrite one-preview-form rule plus `rewrite({planRef})` apply-alone, the read
+selectors and never-cross-file rule, and the bash workdir guideline.
+
+## Standing prefix: before/after bytes (UTF-8, host-visible surface)
+
+Measured from the declared definitions (description + promptSnippet +
+promptGuidelines joined + JSON parameters), default config
+(read/grep/edit/bash/search-query-first/rewrite). "Added" = replacement delta
+over the native definition for read/grep/edit/bash (bash incl. the 54-byte
+loadout line) plus the full payload of the plugin-only search and rewrite.
+
+| Tool | Desc B→A | Snippet B→A | Guidelines B→A | Schema B→A | Total B→A | Added B→A (Δ) |
+|---|---|---|---|---|---|---|
+| read | 303→303 | 81→66 | 581→526 | 489→435 | 1454→1330 | 781→657 (−124) |
+| grep | 221→221 | 60→60 | 49→49 | 809→809 | 1139→1139 | 54→54 (0) |
+| edit | 398→398 | 55→55 | 492→319 | 1453→878 | 2398→1650 | 948→200 (−748) |
+| bash | 334→334 | 28→28 | 215→216 | 395→334 | 972→912 | 435→375 (−60) |
+| search | 1442→996 | 80→33 | 397→306 | 1959→1498 | 3878→2833 | 3878→2833 (−1045) |
+| rewrite | 811→610 | 59→59 | 79→79 | 801→340 | 1750→1088 | 1750→1088 (−662) |
+| **Total** | | | | | **11591→8952** | **7846→5207 (−2639, −33.6%)** |
+
+Pin test `tests/unit/contracts/tool-payload.test.ts` updated to the new measured
+deltas (read 657 + grep 54 + edit 200 + bash 375 = 1286, budget 1303) with the
+rationale in its comment; new `tests/unit/prefix-diet.test.ts` pins added ≤5230
+plus the retained contract phrases and unchanged property names.
+
+## Live screening after the diet (same 7 paired cells)
+
+Run: workflow aggregate 2026-12-26T14:45:03Z, tooling 2026-12-26T14:45:56Z,
+host 1.10.0, both suites `stopped: completed`, exit 0, no budget stop.
+Spend (provider-reported `costUsd`, all cells): **$0.035582** of the $0.60 task cap.
+
+| Metric (7 cells/arm) | A before | A after | S before | S after |
+|---|---:|---:|---:|---:|
+| Verified passes | 7/7 | **7/7** | 7/7 | **7/7** |
+| Turns (total) | 38 | 37 | 36 | 39 |
+| Total tokens (in+cacheR+cacheW+out) | 378,185 | 351,814 | 405,593 | 413,434 |
+| Cost (`costUsd`) | $0.017451 | $0.017356 | $0.019771 | $0.018226 |
+| Cost per verified success | $0.002493 | $0.002480 | $0.002824 | $0.002604 |
+| S premium over A (cost) | — | — | +13.3% | **+5.0%** |
+| Wall time (sum ms) | 103,943 | 110,566 | 135,541 | 113,884 |
+| First-prompt tokens | ~3.79k–3.89k | 3,790–3,899 | ~6.33k–6.44k | **5,728–5,838** |
+| cacheWrite (reported) | 0 | 0 | 0 | 0 |
+
+The standing-prefix gap S−A on the first prompt shrank from ~2.5k tokens to
+~1.9k tokens in every pair, consistent with the −2,639-byte (−33.6%) added-prefix
+cut. S cost fell versus its own baseline (−$0.001545, −7.8%) while A was flat
+(−0.5%), so the S-over-A cost premium narrowed from +13.3% to +5.0%. Total
+tokens for S rose versus baseline (405,593→413,434) despite the smaller prefix:
+1-rep trajectory variance dominates token totals (turns 36→39 for S, and the
+`repo-express-impl-timeout` S cell alone carries 130,816 cache-read tokens).
+
+## Per-task deltas after the diet (S − A, 1 repetition each)
+
+| Task (suite) | Pass A/S | Δturns | Δtotal tokens | Δcost USD | Δwall ms | Δfirst-prompt |
+|---|---|---:|---:|---:|---:|---:|
+| `repo-express-impl-timeout` (workflow) | pass/pass | 0 | +83,309 | +$0.001908 | +11,493 | +1,923 |
+| `autotest-tdd-refactor-normal` (workflow) | pass/pass | +2 | +22,703 | +$0.000738 | +6,262 | +1,925 |
+| `autotest-tdd-fix-normal` (workflow) | pass/pass | +1 | +19,418 | +$0.000430 | +2,160 | +1,939 |
+| `workflow-hono-middleware-split` (workflow) | pass/pass | −2 | −94,088 | −$0.003254 | −18,882 | +1,940 |
+| `git-history` (tooling) | pass/pass | −1 | +1,950 | +$0.000253 | −367 | +1,938 |
+| `tooling-rewrite-bulk` (tooling) | pass/pass | +1 | +13,567 | +$0.000438 | +2,666 | +1,941 |
+| `tooling-read-large` (tooling) | pass/pass | +1 | +14,761 | +$0.000358 | −14 | +1,939 |
+
+Verified stays **7/7 on both arms** (ceiling-limited again) — no success-rate
+signal either way. Per-task token/cost deltas are dominated by trajectory
+choice (e.g. the hono split S win, the express S cache-read blow-up), not by
+the ~1.9k-token prefix difference.
+
+## What this does and does not prove
+
+- **Proves (mechanically):** the plugin's added standing prefix fell by
+  2,639 bytes (−33.6%), and the host-visible first prompt under S fell by
+  ~600 tokens in every paired cell (6.33k–6.44k → 5.73k–5.84k; gap to A
+  ~2.5k → ~1.9k), with schemas and handlers unchanged.
+- **Suggests, does not prove:** cost moved in the expected direction — S's
+  premium over A narrowed (+13.3% → +5.0%) and S wall sum fell, but at
+  1 repetition with ceiling-limited success and trajectory-dominated tokens
+  this is inconclusive (S34). It cannot promote the diet; confirmation needs
+  ≥3 repetitions and the pre-set margins.
+- **Does not prove:** any success, adoption, or retrieval-quality effect
+  (none measured here; search adoption was 1 call in the baseline and these
+  suites verify final artefacts only), nor true OpenCode Go quota consumption
+  (still only the reported-cost proxy, as in the baseline).

@@ -214,7 +214,7 @@ describe("the declared surface is the host's own definition", () => {
       type: "string",
       minLength: 1,
       description:
-        "Working directory for this command. Defaults to the session working directory; a relative path is resolved against it.",
+        "Working directory; relative resolves against session cwd.",
     });
     assert.equal(tool["outputSchema"], native["outputSchema"], "the host's output schema, by reference");
     assert.deepEqual(tool["constrainedSampling"], native["constrainedSampling"]);

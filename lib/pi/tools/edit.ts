@@ -92,12 +92,7 @@ const OPERATION_ABORTED = "Operation aborted";
 export const EDIT_PROMPT_SNIPPET = "Edit with edit: `edits` applies typed items to one file";
 
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Use `write` for a new whole file or full replacement; use `edit` for targeted changes in one " +
-    "file: `edit({path,edits:[{oldText,newText}]})`, lines `{range:{startLine,endLine},content}`, " +
-    "symbol `{symbol,part,content}`; combine items in one call (all resolve against the original " +
-    "file, overlaps refused). Literal repeats: per-text-item `replace_all:true` inside `edits[]`. " +
-    "Several/unknown files: use `rewrite`. Stale refusal (changed since read): use `read` to re-read " +
-    "the file and retry fresh.",
+  "Use `write` for new/whole file; `edit` targeted: `edit({path,edits:[{oldText,newText}]})`, lines `{range:{startLine,endLine},content}`, symbol `{symbol,part,content}` — one form/item, combined vs original (overlaps refused). `replace_all:true` per text item = all repeats. Many files: `rewrite`. Stale: `read`, retry.",
 ];
 
 /* Messages (existing style: `edit: ...; nothing was changed.`) */
@@ -241,47 +236,46 @@ export interface EditReplacementInput {
 
 const editItemSchema = Type.Object(
   {
-    oldText: Type.Optional(Type.String({ description: "Text item: exact text to replace." })),
-    newText: Type.Optional(Type.String({ description: "Text item: replacement text." })),
+    oldText: Type.Optional(Type.String()),
+    newText: Type.Optional(Type.String()),
     replace_all: Type.Optional(
       Type.Boolean({
-        description: "Text item only: replace every occurrence of oldText in the original file.",
+
       }),
     ),
     range: Type.Optional(
       Type.Object(
         {
-          startLine: Type.Integer({ minimum: 1, description: "1-based first line." }),
-          endLine: Type.Integer({ minimum: 1, description: "1-based last line (inclusive)." }),
+          startLine: Type.Integer({ minimum: 1 }),
+          endLine: Type.Integer({ minimum: 1 }),
         },
-        { description: "Lines item: 1-based inclusive lines to replace with content." },
+
       ),
     ),
     content: Type.Optional(
       Type.String({
-        description:
-          'Lines/symbol item: replacement or inserted text. "" deletes the selected lines/definition.',
+        description: 'Lines/symbol; "" deletes.',
       }),
     ),
-    symbol: Type.Optional(Type.String({ minLength: 1, description: "Symbol item: symbol name." })),
+    symbol: Type.Optional(Type.String({ minLength: 1 })),
     part: Type.Optional(
       Type.String({
-        description: 'Symbol item (required with symbol): "definition", "before" or "after".',
+        description: '"definition"|"before"|"after".',
       }),
     ),
   },
-  { description: "Exactly one of: text {oldText,newText,replace_all?}, lines {range,content}, symbol {symbol,part,content}." },
+  { description: "Exactly one: text {oldText,newText,replace_all?} | lines {range,content} | symbol {symbol,part,content}." },
 );
 
 const editObject = Type.Object({
   path: Type.String({
     minLength: 1,
-    description: "The one file this call edits, resolved as the host resolves paths.",
+    description: "File to edit (host path resolution)." 
   }),
   edits: Type.Array(editItemSchema, {
     minItems: 1,
     description:
-      "Non-empty typed items (text/lines/symbol), all resolved against the original file before one write; overlaps are refused.",
+      "Non-empty text/lines/symbol items vs original file; overlaps refused.",
   }),
 });
 

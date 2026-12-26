@@ -222,32 +222,30 @@ describe("search tool surface", () => {
     }
   });
 
-  test("the description carries the four worked examples and stays concise", () => {
+  test("the description carries the combined worked example and routing shapes and stays concise", () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const description = tool.description;
-    for (const call of [
-      'search({query:"application/json"})',
-      'search({query:"src/**/*.ts"})',
-      'search({query:"refreshSession"})',
-      'search({query:"who calls refreshSession?"})',
-      'search({query:"refreshSession",scope:"src"})',
-      'search({query:"refreshSession",workdir:"../wt",scope:"src"})',
-      'search({query:"which tests cover refreshSession?"})',
-    ]) {
-      assert.ok(description.includes(call), `description carries ${call}`);
+    // The prefix diet replaced the seven per-shape worked calls with the shape list below plus
+    // the one same-anchor combined call; the shapes are the contract now.
+    assert.ok(
+      description.includes('search({query:"who calls X, which tests cover X, what breaks if I change X, related context?"})'),
+      "description carries the same-anchor combined worked example",
+    );
+    for (const shape of ["literal (quotes=literal)", "path/glob", "identifier", "whole question"]) {
+      assert.ok(description.includes(shape), `description routes the ${shape} shape`);
     }
-    assert.match(description, /literal/i, "the literal example is named literal");
-    assert.match(description, /definition/i, "the identifier example is named a definition");
+    assert.match(description, /literal/i, "the literal shape is named literal");
+    assert.match(description, /definition/i, "the identifier shape is named a definition");
     assert.match(description, /callers/i, "the question example is named callers");
     assert.match(description, /routes automatically/i, "the query shape selects the route");
     assert.match(description, /whole question/i, "the workflow asks the whole question first");
     assert.match(description, /quotes/i, "exact word text is quoted");
-    assert.match(description, /not proof of coverage/i, "test candidates are static matches, not coverage proof");
     assert.match(description, /start from the task/i, "the description teaches task-first evidence planning");
     assert.doesNotMatch(description, /Structural results end with a Stop line/, "Stop semantics live in the guideline, not duplicated in the description");
-    assert.doesNotMatch(description, /combine[^.]*text\/path\/count\/files\/context[^.]*read/i, "the combine-with-read bridge lives in the guideline, not duplicated in the description");
+    assert.match(description, /read outline:true or ranges for missing bodies/, "the focused-read bridge lives in the description tail after the diet");
+    assert.match(description, /Tests are static candidates, not proof of coverage\./, "test matches are static candidates, not proof of coverage");
     assert.match(description, /who calls X, which tests cover X, what breaks if I change X/, "same-anchor evidence is asked together in one query");
-    assert.match(description, /parallel independent search calls/, "distinct anchors use parallel independent search calls");
+    assert.match(description, /parallel calls/, "distinct anchors use parallel calls");
 
     const snippet = tool.promptSnippet ?? "";
     assert.match(snippet, /\bsearch\b/);
@@ -259,8 +257,8 @@ describe("search tool surface", () => {
       assert.match(guideline, /\bsearch\b/, `every guideline names search: ${guideline}`);
     }
     const joinedGuidelines = guidelines.join("\n");
-    assert.match(joinedGuidelines, /Combine text\/path\/count\/files\/context hits with reads:\[\{outline:true\}\]/, "guideline carries the combine-with-read bridge");
-    assert.match(joinedGuidelines, /follow the Stop line: complete-within-scope = stop; partial = named limit once, never re-grep/, "guideline carries the Stop semantics");
+    assert.match(description, /read outline:true or ranges for missing bodies/, "description tail carries the focused-read bridge");
+    assert.match(joinedGuidelines, /follow the Stop line when shown — complete-within-scope = stop; partial = named limit once, never re-grep/, "guideline carries the Stop semantics");
     assert.match(joinedGuidelines, /empty\/partial is not proof of absence/, "guideline keeps the honesty invariant");
     const bytes = (value: string): number => Buffer.byteLength(value, "utf8");
     const properties = (
@@ -323,7 +321,9 @@ describe("search complete-response pricing and Stop tails (T8 blockers)", () => 
     const tool = createSearchTool(deps()) as unknown as Registered;
     const workflow = tool.promptGuidelines?.find((line) => line.includes("Stop")) ?? "";
     assert.match(workflow, /(?:structural results|Stop line (?:when|if) (?:shown|present))/i);
-    assert.match(workflow, /text\/path\/count\/files\/context.*reads:\[\{outline:true\}\]/);
+    // The diet moved the focused-read bridge from the guideline to the description tail
+    // ("read outline:true or ranges for missing bodies"); the bridge rule itself is unchanged.
+    assert.match(tool.description, /read outline:true or ranges for missing bodies/);
   });
 
   test("offset-only structural suffixes do not claim complete-within-scope", async () => {
@@ -572,14 +572,14 @@ describe("search tool routing", () => {
       JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }
     ).properties;
     const parameterBytes = Object.values(properties).map((property) => property.description ?? "").join("\n");
-    // Exact arithmetic after the prompt-surface trim: Stop/combine semantics moved to the guideline,
-    // description keeps routing/combined phrases only:
-    // description 1442 + snippet 80 + guidelines 397 + parameters 939 = 2858 <= 3300
-    assert.equal(bytes(tool.description), 1442);
-    assert.equal(bytes(snippet), 80);
-    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 397);
-    assert.equal(bytes(parameterBytes), 939);
-    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 2858);
+    // Exact arithmetic after the prefix diet: Stop semantics stay in the guideline, the
+    // focused-read bridge moved to the description tail:
+    // description 1012 + snippet 33 + guidelines 306 + parameters 480 = 1831 <= 4300
+    assert.equal(bytes(tool.description), 1012);
+    assert.equal(bytes(snippet), 33);
+    assert.equal(bytes((tool.promptGuidelines ?? []).join("\n")), 306);
+    assert.equal(bytes(parameterBytes), 480);
+    assert.equal(bytes(tool.description) + bytes(snippet) + bytes((tool.promptGuidelines ?? []).join("\n")) + bytes(parameterBytes), 1831);
   });
 
   test("schema carries per-variable Bash equivalents; description/guidelines teach combinations, structural extras and stop rule", () => {
@@ -624,9 +624,9 @@ describe("search tool routing", () => {
     assert.match(promptText, /N Bash/, "N Bash turns named as the thing replaced");
     assert.match(promptText, /grep chains/, "grep chains named");
     assert.match(promptText, /find\+cat\/sed/, "find+cat/sed named");
-    assert.match(promptText, /per-package loops/, "per-package loops named");
+    assert.match(promptText, /pipelines/, "pipelines named");
     assert.match(promptText, /ONE scoped\/combined search/, "N Bash -> ONE search taught");
-    assert.match(promptText, /parallel independent search calls/, "distinct anchors run in parallel in one turn");
+    assert.match(promptText, /parallel calls/, "distinct anchors run in parallel in one turn");
     assert.match(promptText, /Codemode/, "distinct anchors may batch through Codemode");
     assert.match(promptText, /outline:true/, "read outline combo taught");
     assert.match(promptText, /missing bodies/, "read only missing bodies");
@@ -1398,8 +1398,8 @@ describe("search granularity options (T1 S1-S4)", () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const properties = (JSON.parse(JSON.stringify(tool.parameters)) as { properties: Record<string, { description?: string }> }).properties;
     assert.match(properties["scope"]?.description ?? "", /workdir resolves workspace.*scope.*include\/exclude intersect/i, "scope description publishes the precedence chain");
-    assert.match(properties["limit"]?.description ?? "", /matches \(text.*files\/entries \(path.*presentation items \(structural/i, "limit description states per-route units");
-    assert.match(properties["context"]?.description ?? "", /text.*lines around matches.*structural.*excerpts around non-primary items.*omitted\/0 unchanged/i, "context description states both roles and the omitted/0 identity");
+    assert.match(properties["limit"]?.description ?? "", /\(1-1000\).*matches\/files\/presentation items/i, "limit description states per-route units");
+    assert.match(properties["context"]?.description ?? "", /text lines \(0-5\).*structural excerpts.*omitted\/0 unchanged/i, "context description states both roles and the omitted/0 identity");
     assert.equal("mode" in properties, false, "no production mode param");
     assert.equal("content" in properties, false, "no production content param");
     const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");

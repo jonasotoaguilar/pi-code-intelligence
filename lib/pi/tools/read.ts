@@ -103,7 +103,7 @@ export const READ_KEY_PARAMETER_DESCRIPTION = 'JSON Pointer (`""` = whole docume
 export const READ_SYMBOL_PARAMETER_DESCRIPTION = "Symbol whose definition range to return.";
 
 export const READ_READS_PARAMETER_DESCRIPTION =
-  "Same-file `reads` items (omit for whole file): range, `outline:true`, `symbol`, `key` or `section` — one nonempty form per item; forms/examples in guidelines.";
+  "Same-file `reads` ops (omit=whole file): range, `outline:true`, `symbol`, `key`, `section`; one form/item.";
 
 export const READ_OUTLINE_PARAMETER_DESCRIPTION =
   "List this file's symbols without reading its contents; single-file only.";
@@ -112,7 +112,7 @@ export const READ_OUTLINE_PARAMETER_DESCRIPTION =
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
-export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range, `outline`, `symbol`, `key` or `section` per item)";
+export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range/`outline`/`symbol`/`key`/`section`)";
 
 /**
  * One short bullet naming the tool (S7); the host's own rule is restated, not dropped. The second
@@ -124,9 +124,9 @@ export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range, `outline`, `
  */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Read only missing ranges; shown lines count as read. Whole file: `read({path})`; big/unknown file: `read({path:\"big.ts\",reads:[{outline:true}]})` first; " +
-    "several parts of one file: `read({path,reads:[{offset:10,limit:20},{offset:40,limit:5}]})` (max 10 items / 51200 bytes); " +
-    "one form per item: `section` (heading), `key` (JSON Pointer), `symbol` (definition, needs the structural graph); repeat items for several selectors. Different files: parallel separate `read({path,...})` calls (one per file) or one Codemode script; never cross-file `reads[]`.",
+  "Read missing ranges only. Whole: `read({path})`; big/unknown: `read({path:\"big.ts\",reads:[{outline:true}]})`; " +
+    "parts of one file: `read({path,reads:[{offset:10,limit:20},{offset:40,limit:5}]})` (max 10 items / 51200 bytes); " +
+    "one form per item: `section` (heading), `key` (JSON Pointer), `symbol` (definition, needs the structural graph); repeat for several selectors. Other files: parallel separate `read({path,...})` calls (one per file) or one Codemode script; never cross-file `reads[]`.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */

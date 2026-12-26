@@ -71,33 +71,25 @@ export const RewriteToolInputSchema = Type.Object(
     scope: Type.Optional(
       Type.String({
         minLength: 1,
-        description:
-          "Workspace-relative dir/file to preview; required; no whole-workspace default.",
+        description: "Scope (required).",
       }),
     ),
     oldText: Type.Optional(
-      Type.String({ description: "Literal text to find (case-sensitive; every occurrence; preview form)." }),
+      Type.String(),
     ),
     newText: Type.Optional(
-      Type.String({ description: "Literal replacement (preview form)." }),
+      Type.String(),
     ),
     pattern: Type.Optional(
-      Type.String({
-        description:
-          "AST pattern matching one node with $NAME/$$NAME captures (registered grammars only; not with oldText/newText).",
-      }),
+      Type.String(),
     ),
     replacement: Type.Optional(
-      Type.String({
-        description:
-          "AST replacement template ($NAME captures; empty deletes; preview form).",
-      }),
+      Type.String(),
     ),
     planRef: Type.Optional(
       Type.String({
         minLength: 1,
-        description:
-          "planRef from a preview result (apply form; alone; never with preview fields).",
+        description: "Apply: preview planRef, alone."
       }),
     ),
   },
@@ -675,7 +667,7 @@ export function createRewriteTool(deps: RewriteToolDeps): RewriteToolHandle {
     name: REWRITE_TOOL_NAME,
     label: "Rewrite",
     description:
-      "Preview a scoped replacement, then apply {planRef}. Use rewrite for a multi-file rename/AST rewrite across unknown/many files (what a python/sed loop would do): preview names files/counts/snippets and writes nothing; {planRef} alone applies that exact set and revalidates files. For one/few known files use edit({path,edits:[...]}). Literal preview: {scope,oldText,newText}; AST preview: {scope,pattern,replacement} matches one node ($NAME/$$$NAME captures) in registered grammars; others ineligible. Examples: rewrite({scope:\"src\",oldText:\"foo\",newText:\"bar\"}); rewrite({scope:\"src\",pattern:\"console.log($A)\",replacement:\"logger.log($A)\"}); rewrite({planRef}). PHP/Vue syntax-aware is unsupported. Forms are mutually exclusive; raw plans are refused; apply is not atomic and reports edited/failed/notAttempted.",
+      "Preview, then apply {planRef} alone. rewrite: multi-file rename/AST over many/unknown files (python/sed-loop work); preview names files/counts, writes nothing. Known files: edit({path,edits:[...]}). One preview form: literal {scope,oldText,newText} or AST {scope,pattern,replacement} (one node, $NAME/$$$NAME, registered grammars; PHP/Vue syntax-aware is unsupported); e.g. rewrite({scope:\"src\",oldText:\"foo\",newText:\"bar\"}); rewrite({scope:\"src\",pattern:\"console.log($A)\",replacement:\"logger.log($A)\"}); apply: rewrite({planRef}) alone, revalidated, not atomic (edited/failed/notAttempted). Raw plans refused.",
     promptSnippet: REWRITE_PROMPT_SNIPPET,
     promptGuidelines: [...REWRITE_PROMPT_GUIDELINES],
     parameters: RewriteToolInputSchema,

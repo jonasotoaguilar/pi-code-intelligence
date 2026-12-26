@@ -86,7 +86,7 @@ export const BASH_PURPOSE_CLAUSE =
  * third names `workdir` as the replacement for a per-call `cd` in a fresh shell.
  */
 export const BASH_PROMPT_GUIDELINES: readonly string[] = [
-  "For files use read, search, edit — not bash cat, sed, rg, python.",
+  "For files bash: use read, search, edit — not cat, sed, rg, python.",
   "Use bash to inspect PI_* variables.",
   "Each bash call is a fresh shell: never use `cd`; pass `workdir` — `bash({command:\"npm test\",workdir:\"app\"})`.",
 ];
@@ -95,7 +95,7 @@ export const BASH_PROMPT_GUIDELINES: readonly string[] = [
 const nativeBash = createBashToolDefinition(process.cwd());
 
 export const BASH_WORKDIR_PARAMETER_DESCRIPTION =
-  "Working directory for this command. Defaults to the session working directory; a relative path is resolved against it.";
+  "Working directory; relative resolves against session cwd.";
 
 /**
  * `Type.Unsafe` keeps the new property a plain schema object, as the host's own properties are, so
