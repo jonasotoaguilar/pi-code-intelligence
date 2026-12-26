@@ -914,6 +914,9 @@ function gateLayerFeatures(gates: readonly ContextGateKey[]): NonNullable<Config
     ...(has("testIntelligence") ? { testIntelligence: true } : {}),
     ...(has("verificationContext") ? { verificationContext: true } : {}),
     ...(has("semanticIntelligence") ? { semanticIntelligence: true } : {}),
+    // Not in ALL_CONTEXT_GATE_KEYS: only the SOP arm turns this gate on, so the full-gate
+    // arms (CF/CFB/CFQ/CFTG) and every recorded layer keep their exact bytes.
+    ...(has("searchOperations") ? { searchOperations: true } : {}),
     memoryContext: false,
     handoffContext: false,
   };
@@ -1073,6 +1076,21 @@ const CODE_ONLY_GUIDANCE: ArmDefinition = {
 
 export const CODEMODE_GUIDANCE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_CODEMODE_GUIDANCE, CODE_ONLY_GUIDANCE];
 
+/**
+ * Bench-only typed-search-operations arm (roadmap T5): stock S surface plus only
+ * `features.searchOperations` on, through the same context-gate layer as the gate matrix.
+ * Separate list, selectable only; CN/CO/S and every default plan stay unchanged, and any
+ * cell not selecting SOP registers the byte-identical query-first search surface.
+ */
+const PRODUCT_SEARCH_OPERATIONS: ArmDefinition = contextGateArm({
+  id: "SOP",
+  label: "product-search-operations",
+  summary: "S plus only features.searchOperations on (typed queries[] surface, one item per call in this slice).",
+  gates: ["searchOperations"],
+});
+
+export const SEARCH_OPERATIONS_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_OPERATIONS];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -1106,6 +1124,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...TOOL_GUIDANCE_MATRIX_ARMS,
     ...CODE_MODE_ARMS,
     ...CODEMODE_GUIDANCE_ARMS,
+    ...SEARCH_OPERATIONS_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,

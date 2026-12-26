@@ -79,7 +79,8 @@ export type ArmId =
   | "CN"
   | "CO"
   | "SCG"
-  | "COG";
+  | "COG"
+  | "SOP";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -138,6 +139,8 @@ export interface ArmFeatures {
   readonly testIntelligence?: boolean;
   readonly verificationContext?: boolean;
   readonly semanticIntelligence?: boolean;
+  /** Typed search operations gate (bench SOP arm only); every other arm leaves it undefined. */
+  readonly searchOperations?: boolean;
 }
 
 /**
@@ -183,7 +186,8 @@ export type ContextGateKey =
   | "repositoryActivity"
   | "testIntelligence"
   | "verificationContext"
-  | "semanticIntelligence";
+  | "semanticIntelligence"
+  | "searchOperations";
 
 export interface ArmDefinition {
   readonly id: ArmId;

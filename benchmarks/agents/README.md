@@ -77,7 +77,11 @@ A suite keeps its own counts, heading and rotation, so adding one cannot change 
 run measured. The new mechanism arms (`U`, `F`, `W`, `UW`, `N`, `I`, `DS`, `EX`, `G`, `AR`, `V`) and
 the auto-test policy arms (`ATG`, `ATD`, `ATC`) are selectable with `--arms` on `arch`, `repos` and
 `hard` through each suite's `selectableArms`; `AT` remains selectable through `AUTOTEST_ARMS`, and
-the default plans and recorded arm lists stay unchanged.
+the default plans and recorded arm lists stay unchanged. The typed-search-operations arm `SOP`
+(it is stock `S` plus only `features.searchOperations` on, written through the context-gate
+layer) is likewise selectable through `--arms` on `repos`, `arch`, `hard`, `workflow` and
+`tooling`; no default plan selects it, so unselected runs keep the query-first surface
+byte-identical.
 
 The `scale` turn caps are decoupled from the verdict: caps are doubled so one-file-per-turn work
 still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time
