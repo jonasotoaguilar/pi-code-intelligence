@@ -722,6 +722,7 @@ test("raw transcripts are written beside the cell only with --keep-raw and resul
       tool: "read",
       bytes: 5,
       hash: "2cf24dba5fb0a30e",
+      nested: false,
     },
   ]);
   const offMetrics = offCell.metrics as Record<string, unknown>;
