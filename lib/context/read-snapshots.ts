@@ -64,7 +64,7 @@ export interface ReadSnapshots {
    * relative). Re-recording moves the entry to newest. Over-cap bytes are skipped and forget
    * any prior snapshot for that path.
    */
-  record(path: string, bytes: Uint8Array, cwd?: string): void;
+  record(path: string, bytes: Uint8Array, cwd?: string, generation?: number): void;
   /** The recorded internal hash for a file, or `undefined` when none is held. */
   lookup(path: string, cwd?: string): string | undefined;
   /** Drops one file's snapshot. */
@@ -73,15 +73,21 @@ export interface ReadSnapshots {
   isStale(path: string, bytes: Uint8Array, cwd?: string): boolean;
   /** Drops every snapshot; the session-start / compaction / shutdown hook. */
   clearAll(): void;
+  /** F15: current context generation; advanced by `clearAll()`/`advanceGeneration()`. */
+  generation(): number;
+  /** F15: voids in-flight writes that captured an earlier generation. */
+  advanceGeneration(): number;
 }
 
 export function createReadSnapshots(): ReadSnapshots {
   const byPath = new Map<string, string>();
+  let generation = 0;
 
   const keyOf = (path: string, cwd?: string): string => resolveSnapshotPath(path, cwd);
 
   return {
-    record(path, bytes, cwd) {
+    record(path, bytes, cwd, gen) {
+      if (gen !== undefined && gen !== generation) return; // late write from a previous generation (F15)
       const key = keyOf(path, cwd);
       if (bytes.byteLength > READ_SNAPSHOT_MAX_BYTES) {
         byPath.delete(key);
@@ -112,6 +118,16 @@ export function createReadSnapshots(): ReadSnapshots {
 
     clearAll() {
       byPath.clear();
+      generation += 1; // compact/tree/session-change voids late writes (F15)
+    },
+
+    generation() {
+      return generation;
+    },
+
+    advanceGeneration() {
+      generation += 1;
+      return generation;
     },
   };
 }

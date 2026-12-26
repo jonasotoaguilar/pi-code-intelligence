@@ -336,6 +336,8 @@ interface SessionContextLike {
   sessionManager?: {
     getSessionId?: () => string;
     getLeafId?: () => string | null;
+    /** Pi: root→leaf path; its first entry id is the stable branch identity (F02). */
+    getBranch?: () => readonly { readonly id?: unknown }[];
   };
   isProjectTrusted?: () => boolean;
 }
@@ -453,7 +455,13 @@ function sessionIdOf(ctx: SessionContextLike): string {
 }
 
 function branchIdOf(ctx: SessionContextLike): string {
+  // F02/S42: Pi exposes no stable branch id and `getLeafId()` moves on every append;
+  // the root entry of `getBranch()` is stable for this conversation branch. The leaf is
+  // only a fallback for managers without `getBranch`. Clearing on compact/tree/session
+  // start (below) plus registry generations (F15) keep evidence off abandoned branches.
   try {
+    const rootId = ctx.sessionManager?.getBranch?.()?.[0]?.id;
+    if (typeof rootId === "string" && rootId.length > 0) return rootId;
     return ctx.sessionManager?.getLeafId?.() ?? "main";
   } catch {
     return "main";

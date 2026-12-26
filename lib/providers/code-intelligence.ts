@@ -388,6 +388,21 @@ function terminalSummary(outcome: Outcome<unknown>): string {
   }
 }
 
+/** The only factors the CIE entry cache may depend on (F02/S42): each affects the code data itself. */
+export interface CodeIntelligenceCacheKeyContext {
+  readonly workspace: { readonly id: string; readonly root: string; readonly head?: string; readonly branch?: string };
+  readonly authorizedScope: { readonly readRoots: Iterable<string>; readonly policyVersion: string | number };
+  /** Conversation identity; accepted for call-site compatibility, never a cache factor. */
+  readonly branchId?: string;
+}
+
+/** Workspace+scope identity plus git HEAD/branch freshness — never transcript position (F02). */
+export function codeIntelligenceCacheKey(ctx: CodeIntelligenceCacheKeyContext): string {
+  const roots = [...ctx.authorizedScope.readRoots].sort().join("\0");
+  const workspaceKey = [ctx.workspace.id, ctx.workspace.root, roots, ctx.authorizedScope.policyVersion].join("\0");
+  return [workspaceKey, ctx.workspace.head ?? "", ctx.workspace.branch ?? ""].join("\0");
+}
+
 export function createCodeIntelligenceProvider(options: CodeIntelligenceProviderOptions = {}): CodeIntelligenceProvider {
   const fallback = options.fallback;
   const loadSnapshot: SnapshotLoader = options.snapshotLoader ?? loadWorkspaceSnapshot;
@@ -420,20 +435,17 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
   }
 
   /**
-   * Entry-cache key: workspace identity PLUS branch/HEAD freshness tokens
-   * (`workspace.head`/`workspace.branch` git checkout metadata and the
-   * call's `branchId`). A branch switch or HEAD move therefore misses the
-   * cache and rebuilds instead of serving the previous branch's snapshot;
-   * same-token warm hits stay cheap (no rescan). The on-disk `.git/HEAD`
-   * token validated in `ensure()` covers switches where ctx identity is stale.
+   * Entry-cache key: workspace identity PLUS git branch/HEAD freshness tokens
+   * (`workspace.head`/`workspace.branch` checkout metadata). F02/S42: the call's
+   * conversation `branchId` is deliberately NOT a factor — CIE data depends only on
+   * the code, and a transcript append must never invalidate it. A git branch switch
+   * or HEAD move therefore misses the cache and rebuilds instead of serving the
+   * previous branch's snapshot; same-token warm hits stay cheap (no rescan). The
+   * on-disk `.git/HEAD` token validated in `ensure()` covers switches where ctx
+   * identity is stale.
    */
   function cacheKey(ctx: RequestContext): string {
-    return [
-      workspaceKey(ctx),
-      ctx.workspace.head ?? "",
-      ctx.workspace.branch ?? "",
-      ctx.branchId ?? "",
-    ].join("\0");
+    return codeIntelligenceCacheKey(ctx);
   }
 
   function precheck(ctx: RequestContext): EnsureResult | null {

@@ -314,12 +314,23 @@ export interface MutationResultHookOptions {
   isNestedCall?: (toolCallId: string) => boolean;
 }
 
-/** Session/branch ids from a hook context, with the tools' `session-unknown`/`main` defaults. */
+/**
+ * Session/branch ids from a hook context, with the tools' `session-unknown`/`main`
+ * defaults. F02/S42: the branch identity is the ROOT entry of `getBranch()` (stable
+ * across appends; Pi exposes no stable branch id), with the leaf only as fallback.
+ */
 function sessionIdsOfValue(value: unknown): { sessionId: string; branchId: string } {
   try {
-    const manager = (value as { sessionManager?: { getSessionId?: () => unknown; getLeafId?: () => unknown } } | undefined)?.sessionManager;
+    const manager = (value as { sessionManager?: { getSessionId?: () => unknown; getLeafId?: () => unknown; getBranch?: () => unknown } } | undefined)?.sessionManager;
     const sessionId = manager?.getSessionId?.();
-    const branchId = manager?.getLeafId?.();
+    let branchId: unknown;
+    try {
+      const branch = manager?.getBranch?.();
+      branchId = Array.isArray(branch) ? (branch[0] as { id?: unknown } | undefined)?.id : undefined;
+    } catch {
+      branchId = undefined;
+    }
+    if (typeof branchId !== "string" || branchId.length === 0) branchId = manager?.getLeafId?.();
     return {
       sessionId: typeof sessionId === "string" && sessionId.length > 0 ? sessionId : "session-unknown",
       branchId: typeof branchId === "string" && branchId.length > 0 ? branchId : "main",
@@ -401,6 +412,10 @@ export async function mintVerifiedMutationEvidence(
     if ((typeof parent === "string" && parent.length > 0) || options.isNestedCall?.(toolCallId) === true) return false;
     const input = (record["input"] as Record<string, unknown> | undefined) ?? {};
     const cwd = cwdOfValue(ctx) ?? cwdOfValue(record);
+    // F15: capture the generation this mint started in, before the async file read;
+    // a compact/tree/session change meanwhile advances it and the writes below drop.
+    const generation = typeof options.evidence.generation === "function" ? options.evidence.generation() : undefined;
+    const deliveredGeneration = typeof options.delivered?.generation === "function" ? options.delivered.generation() : undefined;
     const finalText = await readBoundedFile(facts.path, cwd);
     if (finalText === undefined) return false;
     const fileLines = splitDeliveredLines(finalText);
@@ -451,6 +466,7 @@ export async function mintVerifiedMutationEvidence(
       sessionId,
       branchId,
       observedInTranscript: true,
+      ...(generation === undefined ? {} : { generation }),
     });
     if (evidenceId === undefined) return false;
     options.delivered?.record(workspace, rel, {
@@ -458,6 +474,7 @@ export async function mintVerifiedMutationEvidence(
       endLine,
       fingerprint: fingerprintDeliveredLines(fileLines.slice(startLine - 1, endLine)),
       evidenceId,
+      ...(deliveredGeneration === undefined ? {} : { generation: deliveredGeneration }),
     });
     return true;
   } catch {

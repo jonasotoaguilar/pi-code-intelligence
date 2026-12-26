@@ -69,6 +69,13 @@ export interface EvidenceRecordInput {
   readonly evidenceId?: string;
   /** Provenance only: the tool call that delivered/minted this evidence (visibility keys it). */
   readonly toolCallId?: string;
+  /**
+   * F15/S55: the context generation the producing operation started in. When present and
+   * no longer current (the registries were cleared meanwhile), the write is dropped — a
+   * late async result must not re-record evidence for a previous compact/tree/session
+   * context. Absent keeps legacy unguarded behaviour for callers that record synchronously.
+   */
+  readonly generation?: number;
 }
 
 /** A recorded range, as returned by a query (a copy; mutating it changes nothing). */
@@ -137,6 +144,10 @@ export interface EvidenceRegistry {
   /** Drops one scope: every field given must match; no fields drops everything. */
   clear(scope?: { readonly workspace?: string; readonly sessionId?: string; readonly branchId?: string }): void;
   clearAll(): void;
+  /** F15: the current context generation; advanced by `clearAll()`/no-scope `clear()` and `advanceGeneration()`. */
+  generation(): number;
+  /** F15: voids every in-flight write that captured an earlier generation. Returns the new generation. */
+  advanceGeneration(): number;
   size(): number;
   metrics(): EvidenceMetrics;
 }
@@ -245,6 +256,7 @@ export function createEvidenceRegistry(): EvidenceRegistry {
   const byKey = new Map<string, EvidenceRecord>();
   const byId = new Map<string, string>();
   let mintCounter = 0;
+  let generation = 0;
   let recorded = 0;
   let hits = 0;
   let misses = 0;
@@ -266,6 +278,9 @@ export function createEvidenceRegistry(): EvidenceRegistry {
 
   return {
     record(input) {
+      if (input.generation !== undefined && input.generation !== generation) {
+        return undefined; // late result from a previous context generation (F15)
+      }
       if (
         !(input.startLine >= 1 && input.endLine >= input.startLine) ||
         input.contentHash.length === 0 ||
@@ -378,6 +393,7 @@ export function createEvidenceRegistry(): EvidenceRegistry {
       if (scope === undefined) {
         byKey.clear();
         byId.clear();
+        generation += 1;
         return;
       }
       for (const [key, entry] of [...byKey.entries()]) {
@@ -398,6 +414,16 @@ export function createEvidenceRegistry(): EvidenceRegistry {
       byKey.clear();
       byId.clear();
       mintCounter = 0;
+      generation += 1; // compact/tree/session-change: late writes from before are void (F15)
+    },
+
+    generation() {
+      return generation;
+    },
+
+    advanceGeneration() {
+      generation += 1;
+      return generation;
     },
 
     size() {
