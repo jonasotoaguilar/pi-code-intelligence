@@ -25,7 +25,7 @@
  */
 
 import { constants as fsConstants } from "node:fs";
-import { access as fsAccess, readFile } from "node:fs/promises";
+import { access as fsAccess, open as fsOpen, readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve as resolvePath } from "node:path";
 
 import {
@@ -1259,6 +1259,55 @@ interface ElisionCandidate {
   readonly effectiveEnd?: number;
 }
 
+/** Hard byte cap for the elision freshness re-read (F13 bounded reads). */
+export const ELISION_FRESHNESS_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Reads, through a descriptor, only the text through `maxLine` (the furthest
+ * line any elision candidate needs) and never more than
+ * {@link ELISION_FRESHNESS_MAX_BYTES}. Returns `undefined` when the file is
+ * not a regular file, cannot be read, or the needed lines lie past the cap —
+ * in every such case freshness is unproven and the caller must not elide.
+ */
+async function readTextThroughLine(path: string, maxLine: number): Promise<string | undefined> {
+  let handle;
+  try {
+    handle = await fsOpen(path, "r");
+  } catch {
+    return undefined;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return undefined;
+    const chunks: Buffer[] = [];
+    let bytesRead = 0;
+    let newlines = 0;
+    while (newlines < maxLine) {
+      if (bytesRead >= ELISION_FRESHNESS_MAX_BYTES) return undefined;
+      const want = Math.min(64 * 1024, ELISION_FRESHNESS_MAX_BYTES - bytesRead);
+      const buffer = Buffer.alloc(want);
+      const { bytesRead: n } = await handle.read(buffer, 0, want, null);
+      if (n === 0) break;
+      bytesRead += n;
+      const chunk = buffer.subarray(0, n);
+      for (let i = chunk.indexOf(0x0a); i !== -1; i = chunk.indexOf(0x0a, i + 1)) newlines += 1;
+      chunks.push(chunk);
+    }
+    const all = Buffer.concat(chunks);
+    if (newlines < maxLine) return all.toString("utf8");
+    let seen = 0;
+    for (let i = all.indexOf(0x0a); i !== -1; i = all.indexOf(0x0a, i + 1)) {
+      seen += 1;
+      if (seen === maxLine) return all.subarray(0, i + 1).toString("utf8");
+    }
+    return all.toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 /**
  * The plain-read text with whole already-delivered blocks elided (S9–S10), or `undefined` when
  * nothing may be elided — in which case the caller returns the host result untouched, byte for
@@ -1344,10 +1393,13 @@ async function elidedDeliveredText(
   if (candidates.length === 0) {
     return undefined;
   }
-  let currentText: string;
-  try {
-    currentText = await readFile(absolute, "utf8");
-  } catch {
+  // Bounded freshness read: only the lines up to the furthest candidate are
+  // needed to prove (or refute) freshness, and the byte count is capped. When
+  // that bounded read cannot reach the furthest candidate line, freshness is
+  // unproven and the caller falls back to delivering the host text untouched.
+  const maxCandidateLine = Math.max(...candidates.map((c) => c.block.endLine));
+  const currentText = await readTextThroughLine(absolute, maxCandidateLine);
+  if (currentText === undefined) {
     return undefined;
   }
   const fileLines = splitDeliveredLines(currentText);

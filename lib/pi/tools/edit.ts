@@ -940,6 +940,19 @@ async function executeOwned(
     throwIfAborted();
     const rawBytes = await readFile(absolutePath);
     throwIfAborted();
+    // File identity (dev/ino/size/mtime) of the bytes just read, re-verified
+    // immediately before the write below (F13 TOCTOU): the in-memory mutation
+    // queue coordinates only this process's edits, never an external writer
+    // landing between validation and the atomic write.
+    const fileIdentityOf = async (): Promise<string | undefined> => {
+      try {
+        const info = await fsStat(absolutePath);
+        return `${String(info.dev)}:${String(info.ino)}:${String(info.size)}:${String(info.mtimeMs)}`;
+      } catch {
+        return undefined;
+      }
+    };
+    const identityAtRead = await fileIdentityOf();
     if (snapshots !== undefined && snapshots.isStale(absolutePath, rawBytes)) {
       throw new Error(readSnapshotStaleMessage(path));
     }
@@ -963,6 +976,11 @@ async function executeOwned(
     throwIfAborted();
     const freshBytes = await readFile(absolutePath);
     if (!freshBytes.equals(rawBytes)) throw new Error(editChangedMessage(path));
+    throwIfAborted();
+    const identityNow = await fileIdentityOf();
+    if (identityAtRead !== undefined && identityNow !== undefined && identityNow !== identityAtRead) {
+      throw new Error(editChangedMessage(path));
+    }
     throwIfAborted();
     const finalContent = bom + finalText;
     await writeFile(absolutePath, finalContent, "utf-8");
