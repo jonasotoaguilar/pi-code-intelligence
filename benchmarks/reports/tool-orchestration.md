@@ -118,3 +118,26 @@ Interpretation:
 - **Conditional Codemode guidance is not safe to promote globally.** It helps code-only on workflow in paired same-run comparison (`COG` vs `CO`: tokens −18.6%, cost −20.2%, turns −8.3%, wall −17.5%) and `COG` narrowly beats fixed native workflow totals across all four metrics; but it hurts tooling (`COG` vs `CO`: tokens +32.9%, cost +28.7%, turns +15.4%, wall +14.9%) and `SCG` is worse than `S` on both suites (workflow dominated by a 406,338-token Hono rep-1 outlier; tooling +17.7% tokens, +11.3% wall). Keep guidance benchmark-only (`SCG`/`COG`), no product emission.
 - **Trims/read guidance effects are mixed and need a matched pre-trim 2-rep baseline before claiming a win.** Workflow/tooling 2-rep totals are higher than the fixed native totals except `COG` workflow; compared with the earlier 1-rep post-#122 screen, `tooling-read-large` improved per-rep (S 32,585→~25,855; CN 38,215→~26,806 tokens) with reads still used (1–4/cell) and fewer bash calls, but rep/model variance and other changes prevent causal attribution. Surface bytes are objectively lower with triggers/refusals preserved.
 - `CN`'s single turn-limit failure (`repo-express-impl-timeout` rep 1) is an agent turn-limit outcome, not a tool refusal; no other arm failed.
+
+## Roadmap implementation integrated matrix (2 reps, commit `793bef0`, after T1–T8)
+
+Model/provider/thinking as above. Native `A` remains the fixed 2-rep baseline. Arms run after full implementation: `S` (stock product), `SOP` (S + `features.searchOperations` explicit typed operations), `SH` (S + `integration.hideTools:["grep","find","ls"]`), `GCR` (S + `features.contextReuse`). All tooling cells verified; workflow had provider-stream `inactivity-timeout` stalls recorded as non-verified, not product refusals.
+
+| Suite | Arm | Verified | Tokens | Cost | Turns | Wall | vs native fixed tokens/cost/turns/wall |
+|---|---|---:|---:|---:|---:|---:|---|
+| workflow | native `A` (fixed, 2 reps) | 8/8 | 499,569 | $0.025587 | 52 | 212.8 s | — |
+| workflow | `S` | 8/8 | 1,051,387 | $0.035823 | 62 | 218.3 s | +110.5% / +40.0% / +19.2% / +2.6% |
+| workflow | `SOP` | 7/8 | 842,628 | $0.034920 | 57 | 306.6 s | incomplete (+68.7% tok with 1 stream timeout) |
+| workflow | `GCR` | 5/8 | 1,147,329 | $0.038589 | 71 | 841.2 s | incomplete (2 stream timeouts + 1 turn-limit) |
+| workflow | `SH` | 8/8 | 866,241 | $0.033311 | 57 | 179.0 s | +73.4% / +30.2% / +9.6% / −15.9% |
+| tooling | native `A` (fixed, 2 reps) | 6/6 | 144,065 | $0.007512 | 27 | 66.3 s | — |
+| tooling | `S` | 6/6 | 230,513 | $0.009787 | 28 | 64.1 s | +60.0% / +30.3% / +3.7% / −3.3% |
+| tooling | `SOP` | 6/6 | 223,732 | $0.010968 | 28 | 64.6 s | +55.3% / +46.0% / +3.7% / −2.5% |
+| tooling | `GCR` | 6/6 | 250,833 | $0.012337 | 27 | 71.3 s | +74.1% / +64.2% / 0% / +7.6% |
+| tooling | `SH` | 6/6 | 209,341 | $0.009506 | 28 | 67.1 s | +45.3% / +26.5% / +3.7% / +1.3% |
+
+Notes:
+- `SH` hides `grep`/`find`/`ls` from direct and Code Mode catalogs; its cells used no grep/find/ls calls and remained verified. Its first matrix run failed ONLY because the benchmark runner's declared-tool ownership check incorrectly expected the hidden names to be declared; fixed in `793bef0` (`expectedHiddenTools`) and `SH` rerun alone (`$TMPDIR/cm-sh`); the failed cells are not counted.
+- `SOP`/`GCR` workflow failures were host/provider stream inactivity timeouts (raw logs end mid-toolcall delta, no tool error) plus one GCR turn-limit whose probe passed; they are recorded as incomplete and not promoted.
+- Relative to `S`, `SH` used fewer tokens/cost on both suites (workflow 866k vs 1,051k tokens, tooling 209k vs 231k) with no grep/find/ls calls, but still did not beat the fixed native baseline on tokens/cost; no default/behavior promotion from this matrix.
+- T6c `structuredToolOutputs` and T8 hybrid/containment/evidence-ID efficacy are validated offline by unit/pinned-host probes, not paid arms in this matrix; their net token effect and formatter/marker variants remain follow-up experiments. All T9 offline evidence checks and complete local gates passed before the matrix (typecheck, boundaries, unit 4602/4602, integration 311/311, smoke:pack); harness fix `793bef0` has focused suite verification + CI to recheck.
