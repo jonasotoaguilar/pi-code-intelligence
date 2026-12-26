@@ -21,7 +21,8 @@ export type SuiteName =
   | "autotest"
   | "autotest-tdd"
   | "workflow"
-  | "tooling";
+  | "tooling"
+  | "choice-v1";
 
 export type ArmId =
   | "A"
@@ -300,6 +301,15 @@ export interface AutoTestArmConfig {
   readonly noRerunGuidance?: boolean;
 }
 
+/** The six choice-v1 families (DISCOVERY_EXPERIMENTS_V1 §6 C1), two prompts each. */
+export type ChoiceFamily =
+  | "name-search"
+  | "symptom-search"
+  | "inventory"
+  | "known-location"
+  | "history"
+  | "targeted-change";
+
 export type TaskClass =
   | "structural-edit"
   | "caller-impact"
@@ -365,7 +375,9 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest" | "autotest-tdd" | "tooling";
+  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest" | "autotest-tdd" | "tooling" | "choice-v1";
+  /** Choice-v1 family of this prompt; absent outside that suite. */
+  readonly choiceFamily?: ChoiceFamily;
   /**
    * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
    * reported in their own bucket and excluded from the `decision` paired denominator. Default false.
@@ -504,6 +516,8 @@ export interface RunPlan {
   readonly seed: number;
   /** Alternate baseline checkout for baseline-package arms; absent when not supplied. */
   readonly baselinePackageRoot?: string;
+  /** First-batch stop (choice-v1): end each cell at its first tool batch; absent/false is the default full-trajectory behaviour. */
+  readonly firstBatch?: boolean;
   /** Whether `--approve` workspace trust was aligned across every arm in this plan. */
   readonly approveWorkspaces?: boolean;
   readonly arms: readonly ArmDefinition[];
@@ -791,6 +805,38 @@ export interface VerifierResult {
   readonly partialScoreSource?: "gold-file-set" | "editable-files" | "tap-summary" | "subtests";
 }
 
+/** One observed first-batch tool call: name, raw arguments, and argument validity for the arm. */
+export interface FirstBatchCall {
+  readonly toolName: string;
+  readonly args: unknown;
+  /** True when args are a plain object and the tool is in the arm's declared set. */
+  readonly valid: boolean;
+}
+
+/**
+ * The recorded first natural choice of a choice-v1 cell (S66 C1): the first batch of tool
+ * calls (empty for a direct answer), never counted as a task success.
+ */
+export interface FirstBatchRecord {
+  readonly reason: "first-batch-stop";
+  readonly directAnswer: boolean;
+  readonly calls: readonly FirstBatchCall[];
+  /** Tool names the host declared to the model in this cell, when observed. */
+  readonly declaredTools?: readonly string[];
+  /** Prompt tokens of the first request (input + cache read + cache write), when reported. */
+  readonly promptTokens?: number;
+  /** Provider-reported cost of the measured first request(s), when reported. */
+  readonly costUsd?: number;
+  /** Visible prefix bytes of the first request as built by the trajectory builder (0 when unobservable). */
+  readonly prefixBytes?: number;
+  /** Model generation time of the first request in ms, when derivable; null when unknown. */
+  readonly modelMs?: number | null;
+}
+
+// "first-batch-stop" is recorded at runtime for choice-v1 cells (see FirstBatchRecord);
+// it is deliberately not a CellOutcome member here: report.ts's exhaustive outcome counts
+// (outside this change's surfaces) keep counting only full-trajectory outcomes, and
+// countOutcomes already ignores outcomes outside its list.
 export type CellOutcome =
   | "verified-pass"
   | "verified-fail"
@@ -862,6 +908,8 @@ export interface CellResult {
   readonly provenance?: CellProvenance;
   /** Stable per-conversation session id (S20); absent when the cell ran ephemeral. */
   readonly sessionId?: string;
+  /** First-batch decision record (choice-v1 only); absent on full-trajectory cells. */
+  readonly firstBatch?: FirstBatchRecord;
 }
 
 export type PilotStop = "completed" | "budget" | "attempts";

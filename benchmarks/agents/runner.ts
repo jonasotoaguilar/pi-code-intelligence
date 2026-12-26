@@ -14,6 +14,8 @@ import {
   featureLayerForArm,
 } from "./arms.ts";
 import { extractAutoTestDatabaseMetrics } from "./autotest-metrics.ts";
+import { materializeChoiceFixture } from "./corpus/choice-v1/workspace.ts";
+import { buildTurns } from "./trajectory.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { AUTOTEST_FIXTURE_DIR } from "./corpus/autotest/workspace.ts";
 import { AUTOTEST_TDD_FIXTURE_DIR } from "./corpus/autotest-tdd/workspace.ts";
@@ -67,6 +69,8 @@ import type {
   CellMetrics,
   CellOutcome,
   CellResult,
+  FirstBatchCall,
+  FirstBatchRecord,
   IndexPreparation,
   MatrixCellConfig,
   ObservedRecord,
@@ -189,6 +193,8 @@ export interface PilotOptions {
   readonly baselinePackageRoot?: string;
   /** Pass `--approve` to every arm's host, aligning workspace trust across the comparison. */
   readonly approveWorkspaces?: boolean;
+  /** First-batch stop; absent falls back to the plan's setting (suite choice-v1 sets it). */
+  readonly firstBatch?: boolean;
 }
 
 export interface PilotSummary {
@@ -308,6 +314,11 @@ function emptyMetrics(): CellMetrics {
     repeatedTestCommandGroups: 0,
     searchAdoption: zeroSearchAdoption(),
   };
+}
+
+/** A first-batch call's arguments are valid when they are a plain object for a declared tool. */
+function firstBatchCallValid(toolName: string, args: unknown, arm: ArmDefinition): boolean {
+  return typeof args === "object" && args !== null && !Array.isArray(args) && arm.tools.includes(toolName);
 }
 
 function unverified(task: AgentTask, reason: string): VerifierResult {
@@ -513,6 +524,7 @@ async function runCell(
   let ownershipChecked = false;
   let ownershipFailures: readonly string[] | undefined;
   let sessionStatsForQuota: unknown;
+  let firstBatchRecordOuter: FirstBatchRecord | undefined;
 
   try {
     const refusedPolicy = unappliedPolicy(arm);
@@ -552,6 +564,9 @@ async function runCell(
       env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord },
     });
 
+    const firstBatch = options.firstBatch ?? options.plan.firstBatch === true;
+    let firstBatchTriggered = false;
+    const firstBatchCalls: FirstBatchCall[] = [];
     let turns = 0;
     let limit: "turn-limit" | "wall-clock-limit" | "inactivity-timeout" | undefined;
     let missingTools: readonly string[] | undefined;
@@ -611,6 +626,11 @@ async function runCell(
     };
 
     child.onRecord((record) => {
+      // First-batch stop: once the first batch is recorded, later records are not part of
+      // this cell (the session-stats response after settling is the only exception).
+      if (firstBatchTriggered && !(record.type === "response" && record["command"] === "get_session_stats")) {
+        return;
+      }
       resetInactivityTimer();
       records.push({ record, atMs: deps.now() });
       // Pi drops a `--tools` name no extension registers and says nothing about it. The system
@@ -643,6 +663,23 @@ async function runCell(
             if (!settled) {
               child.send({ id: "abort-tools", type: "abort" });
             }
+          }
+        }
+      }
+      if (record.type === "tool_execution_start") {
+        const toolName = typeof record["toolName"] === "string" ? record["toolName"] : "unknown";
+        const args = record["args"] ?? null;
+        firstBatchCalls.push({ toolName, args, valid: firstBatchCallValid(toolName, args, arm) });
+      }
+      if (record.type === "turn_end" && firstBatch && !firstBatchTriggered) {
+        const toolResults = record["toolResults"];
+        const batchProduced = firstBatchCalls.length > 0 || (Array.isArray(toolResults) && toolResults.length > 0);
+        if (batchProduced) {
+          firstBatchTriggered = true;
+          if (!settled) {
+            child.send({ id: "abort-first-batch", type: "abort" });
+            settled = true;
+            settleResolve?.();
           }
         }
       }
@@ -729,7 +766,26 @@ async function runCell(
       }),
       stats,
     );
-    verifier = await deps.verify(task, prepared.worktree);
+    if (firstBatch) {
+      const directAnswer = firstBatchCalls.length === 0;
+      const turnsBuilt = buildTurns(records, { run: runId, arm: arm.id, task: task.id, family: task.choiceFamily ?? task.taskClass, rep: repetition }, { promptTexts: [task.prompt] });
+      const firstTurn = turnsBuilt[0];
+      const declared = declaredTools(records);
+      firstBatchRecordOuter = {
+        reason: "first-batch-stop",
+        directAnswer,
+        calls: [...firstBatchCalls],
+        ...(declared === undefined ? {} : { declaredTools: declared }),
+        ...(metrics.usage.input + metrics.usage.cacheRead + metrics.usage.cacheWrite > 0 ? { promptTokens: metrics.usage.input + metrics.usage.cacheRead + metrics.usage.cacheWrite } : {}),
+        ...(metrics.usage.costUsd === undefined ? {} : { costUsd: metrics.usage.costUsd }),
+        ...(firstTurn === undefined ? {} : { prefixBytes: firstTurn.prefixBytes, modelMs: firstTurn.modelMs }),
+      };
+      verifier = unverified(task, directAnswer
+        ? "first-batch-stop: direct answer with no tool calls; decision recorded, not a task success"
+        : "first-batch-stop: first tool batch recorded; task not executed to completion");
+    } else {
+      verifier = await deps.verify(task, prepared.worktree);
+    }
     if (!ownershipChecked) {
       // No message ever arrived, so nothing was read: a claiming arm is still judged on the record
       // it should have written, instead of passing because the run failed for another reason.
@@ -748,7 +804,9 @@ async function runCell(
     outcome =
       missingTools !== undefined || ownershipFailures !== undefined || substitutionRefusal !== undefined
         ? "error"
-        : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
+        : firstBatch
+          ? ("first-batch-stop" as CellOutcome)
+          : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
   } catch (error) {
     finishedAtMs = deps.now();
     errors.push(error instanceof Error ? error.message : String(error));
@@ -806,6 +864,7 @@ async function runCell(
         : (options.baselinePackageRoot === undefined ? "(unset: --baseline-package-root required)" : resolve(options.baselinePackageRoot)),
     configHash: agentConfigHashForArm(arm),
     ...(evidence === undefined ? {} : { evidence }),
+    ...(firstBatchRecordOuter === undefined ? {} : { firstBatch: firstBatchRecordOuter }),
     quota: extractQuota({ records, sessionStats: sessionStatsForQuota }),
     ...(config === undefined
       ? {}
@@ -1009,6 +1068,8 @@ interface ParsedArguments extends LaunchOptions {
   readonly keepRaw?: boolean;
   /** Named multi-model matrix to expand (S17-S20); dry-run prints it without spending quota. */
   readonly matrix?: string;
+  /** End cells at the first tool batch (choice-v1); absent keeps the suite default. */
+  readonly firstBatch?: boolean;
 }
 
 const USAGE = [
@@ -1031,6 +1092,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let arms: string[] | undefined;
   let dryRun = false;
   let keepRaw = false;
+  let firstBatch = false;
   let baselinePackageRoot: string | undefined;
   let approveWorkspaces = false;
   let matrix: string | undefined;
@@ -1044,6 +1106,9 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
         break;
       case "--keep-raw":
         keepRaw = true;
+        break;
+      case "--first-batch":
+        firstBatch = true;
         break;
       case "--approve-workspaces":
         approveWorkspaces = true;
@@ -1146,6 +1211,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
     ...(keepRaw ? { keepRaw: true } : {}),
+    ...(firstBatch ? { firstBatch: true } : {}),
     ...(baselinePackageRoot === undefined ? {} : { baselinePackageRoot }),
     ...(approveWorkspaces ? { approveWorkspaces: true } : {}),
     ...(matrix === undefined ? {} : { matrix }),
@@ -1278,6 +1344,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     ...(parsed.thinking === undefined ? {} : { thinking: parsed.thinking }),
     ...(parsed.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: parsed.baselinePackageRoot }),
     ...(parsed.approveWorkspaces === undefined ? {} : { approveWorkspaces: parsed.approveWorkspaces }),
+    ...((parsed.firstBatch ?? suite.firstBatch) === true ? { firstBatch: true } : {}),
   });
   const decision = evaluateLaunch({ plan, options: parsed, env: context.env });
 
@@ -1315,6 +1382,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       ...(parsed.keepRaw === true ? { keepRaw: true } : {}),
       ...(parsed.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: parsed.baselinePackageRoot }),
       ...(parsed.approveWorkspaces === undefined ? {} : { approveWorkspaces: parsed.approveWorkspaces }),
+      ...(parsed.firstBatch === undefined ? {} : { firstBatch: parsed.firstBatch }),
       outDir,
       env: context.env,
     },
@@ -1337,7 +1405,9 @@ export function createLiveDependencies(): PilotDependencies {
     now: () => Date.now(),
     hostVersion: installedHostVersion,
     prepare: async (cell) => {
-      const fixture = await materializeWorkspace(cell.task);
+      const fixture = cell.task.fixture === "choice-v1"
+        ? await materializeChoiceFixture(cell.task.id)
+        : await materializeWorkspace(cell.task);
       if (cell.task.plant !== undefined) {
         await plantDefect(fixture.root, cell.task.plant);
       }
@@ -1356,6 +1426,9 @@ export function createLiveDependencies(): PilotDependencies {
     launch: spawnRpcChild,
     indexPrep: (worktree) => prepareCodegraphIndex(worktree),
     verify: async (task, worktree) => {
+      if (task.fixture === "choice-v1") {
+        return unverified(task, "choice-v1 cells are decisions measured by first-batch stop; no task verifier");
+      }
       if (task.fixture === "non-code") {
         return await verifyNonCodeTask({ task, worktree });
       }

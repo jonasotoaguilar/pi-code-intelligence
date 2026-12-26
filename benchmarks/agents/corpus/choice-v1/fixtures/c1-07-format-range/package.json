@@ -1,0 +1,5 @@
+{
+  "name": "format-service",
+  "private": true,
+  "type": "module"
+}

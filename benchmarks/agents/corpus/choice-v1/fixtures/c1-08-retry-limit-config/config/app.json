@@ -1,0 +1,10 @@
+{
+  "service": "billing",
+  "limits": {
+    "retry": 4,
+    "timeoutMs": 2000
+  },
+  "features": {
+    "invoices": true
+  }
+}

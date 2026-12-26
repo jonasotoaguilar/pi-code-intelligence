@@ -33,6 +33,7 @@ import { AUTOTEST_TASKS } from "./corpus/autotest/tasks.ts";
 import { AUTOTEST_TDD_TASKS } from "./corpus/autotest-tdd/tasks.ts";
 import { HARD_TASKS } from "./corpus/hard/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
+import { CHOICE_V1_TASKS } from "./corpus/choice-v1/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { SCALE_TASKS } from "./corpus/scale/tasks.ts";
@@ -43,6 +44,7 @@ import { DEFAULT_RUN_SEED } from "./types.ts";
 import type {
   AgentTask,
   ArmDefinition,
+  ArmId,
   MatrixCellConfig,
   ObservedRecord,
   OfficialModel,
@@ -416,7 +418,12 @@ export interface PilotSuite {
   readonly selectableArms?: readonly ArmDefinition[];
   /** First line of the printed plan; the `agents` value is the one recorded B03 runs used. */
   readonly planLabel: string;
+  /** End cells at the first tool batch (choice-v1); absent keeps full-trajectory behaviour. */
+  readonly firstBatch?: boolean;
 }
+
+/** The §6 C1 arms in the stated order: A, S, SP, L0S, LD, LG, L1S, LP, LE, LN. */
+export const CHOICE_V1_ARM_IDS: readonly ArmId[] = ["A", "S", "SP", "L0S", "LD", "LG", "L1S", "LP", "LE", "LN"];
 
 /**
  * The suite registry. A suite is a pair of committed corpora, never a branch inside `main`: adding
@@ -512,6 +519,16 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // changing the default A/S plan.
     selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS, ...DISCOVERY_V1_ARMS],
   },
+  "choice-v1": {
+    name: "choice-v1",
+    planLabel: "Choice-v1 plan (first natural choice, first-batch stop)",
+    tasks: CHOICE_V1_TASKS,
+    // §6 C1 arms in the stated order: A, S, SP, L0S, LD, LG, L1S, LP, LE, LN. These are
+    // decisions, not tasks: no verifier, 1 repetition, first-batch stop (120 cells).
+    arms: CHOICE_V1_ARM_IDS.map((id) => armById(id)),
+    selectableArms: CHOICE_V1_ARM_IDS.map((id) => armById(id)),
+    firstBatch: true,
+  },
   tooling: {
     name: "tooling",
     planLabel: "Tooling pilot plan (rewrite, read selectors and git history)",
@@ -551,6 +568,7 @@ export const SUITE_NAMES = [
   "autotest-tdd",
   "workflow",
   "tooling",
+  "choice-v1",
 ] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
@@ -574,6 +592,8 @@ export interface BuildPlanInput {
   readonly baselinePackageRoot?: string;
   /** Grant workspace trust (`--approve`) to every arm in this plan, aligning trust across arms. */
   readonly approveWorkspaces?: boolean;
+  /** First-batch stop for every cell; defaults from the suite definition (choice-v1 on). */
+  readonly firstBatch?: boolean;
 }
 
 /** The pre-registered arm-order rule: task `i`, repetition `r` starts at `(i + r) mod arms.length`. */
@@ -637,6 +657,7 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
     seed: input.seed ?? DEFAULT_RUN_SEED,
     ...(input.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: input.baselinePackageRoot }),
     ...(input.approveWorkspaces === undefined ? {} : { approveWorkspaces: input.approveWorkspaces }),
+    ...(input.firstBatch === true ? { firstBatch: true } : {}),
     arms: input.arms,
     tasks: input.tasks,
     cells,
@@ -657,6 +678,8 @@ export interface LaunchOptions {
   readonly baselinePackageRoot?: string;
   /** Pass the host `--approve` trust grant to every arm, aligning trust across the comparison. */
   readonly approveWorkspaces?: boolean;
+  /** First-batch stop for every cell in the plan. */
+  readonly firstBatch?: boolean;
 }
 
 export interface LaunchDecision {
@@ -669,6 +692,7 @@ export interface LaunchDecision {
   readonly inactivityTimeoutMs?: number;
   readonly baselinePackageRoot?: string;
   readonly approveWorkspaces?: boolean;
+  readonly firstBatch?: boolean;
 }
 
 function isPositiveInteger(value: number): boolean {
@@ -834,6 +858,7 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     ...(options.inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs: options.inactivityTimeoutMs }),
     ...(options.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: options.baselinePackageRoot }),
     ...(options.approveWorkspaces === undefined ? {} : { approveWorkspaces: options.approveWorkspaces }),
+    ...(options.firstBatch === undefined ? {} : { firstBatch: options.firstBatch }),
   };
 }
 
@@ -891,6 +916,9 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
         `memoryContext ${arm.features.memoryContext ? "on" : "off"} (no host memory client seam in runner), ` +
         `handoffContext ${arm.features.handoffContext ? "on" : "off"} (no host handoff bundle seam in runner, so off delivers nothing falsely)`,
     );
+  }
+  if (plan.firstBatch === true) {
+    lines.push("first-batch: on (each cell ends at its first tool batch as first-batch-stop; a decision, never a task success)");
   }
   if (plan.approveWorkspaces === true) {
     lines.push("workspace trust: --approve-workspaces on (--approve passed to every arm; trust aligned across arms)");
