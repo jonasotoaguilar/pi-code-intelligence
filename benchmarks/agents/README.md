@@ -352,6 +352,18 @@ Context Engine search/read, implementation to edit/rewrite, verification to focu
 commands, and Bash to builds/tests/git/scripts. Default suites and recorded arm lists are
 unchanged.
 
+### Benchmark-only codemode guidance (`SCG`, `COG`)
+
+`CODEMODE_GUIDANCE_ARMS` is a separate bench-only list, selectable on `workflow` and `tooling`
+only; `CN`/`CO` pins and every default plan stay unchanged. `SCG` is arm `S`'s exact surface plus
+`benchmarks/agents/extensions/codemode-guidance.ts`; `COG` is arm `CO` (native
+`codemode.mode: "only"` via `agentSettings`) plus the same extension. The extension emits one
+compact fixed `codemode_guidance` section only while `codemode` is selected (otherwise it removes
+only its own key): parallel independent reads/searches via `Promise.allSettled` over
+`tools.read`/`tools.search` returning only needed fields/ranges, filtering before return, one
+dependent search→read→edit chain only when one objective, and a direct call for one simple
+operation. It never forces codemode and carries no product promotion until observed benefit.
+
 ### Context Engine gate matrix (`GPB`, `GPC`, `GSA`, `GCR`, `GFL`, `GRA`, `GTI`, `GVC`, `GSI`, `CPR`, `CTE`, `CCE`)
 
 `CONTEXT_GATE_MATRIX_ARMS` is a separate bench-only list selectable on `workflow`, never

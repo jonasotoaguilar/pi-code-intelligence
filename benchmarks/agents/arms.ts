@@ -70,6 +70,7 @@ const TOOL_ROUTING_EXTENSION = "benchmarks/agents/extensions/tool-routing.ts";
 const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discovery-guard.ts";
 const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
 const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
+const CODEMODE_GUIDANCE_EXTENSION = "benchmarks/agents/extensions/codemode-guidance.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -1044,6 +1045,34 @@ const CODE_ONLY: ArmDefinition = {
 
 export const CODE_MODE_ARMS: readonly ArmDefinition[] = [CODE_NATIVE_NO_CODEMODE, CODE_ONLY];
 
+/** Bench-only S4 arms: S/CO surfaces plus the conditional codemode-guidance extension. Separate list; CN/CO pins and defaults unchanged. */
+const PRODUCT_SEARCH_CODEMODE_GUIDANCE: ArmDefinition = {
+  id: "SCG",
+  label: "product-search-codemode-guidance",
+  summary: "Arm S plus the benchmark-only conditional codemode guidance section (emitted only while codemode is selected); no product promotion.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, CODEMODE_GUIDANCE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+const CODE_ONLY_GUIDANCE: ArmDefinition = {
+  id: "COG",
+  label: "code-mode-only-guidance",
+  summary: "Arm CO (codemode.mode=only) plus the benchmark-only conditional codemode guidance section; no product promotion.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION, CODEMODE_GUIDANCE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  agentSettings: { codemode: { mode: "only" } },
+};
+
+export const CODEMODE_GUIDANCE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_CODEMODE_GUIDANCE, CODE_ONLY_GUIDANCE];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -1076,6 +1105,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...CONTEXT_GATE_MATRIX_ARMS,
     ...TOOL_GUIDANCE_MATRIX_ARMS,
     ...CODE_MODE_ARMS,
+    ...CODEMODE_GUIDANCE_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -1141,6 +1171,8 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     arm.id === "TG" ||
     arm.id === CODE_NATIVE_NO_CODEMODE.id ||
     arm.id === CODE_ONLY.id ||
+    arm.id === PRODUCT_SEARCH_CODEMODE_GUIDANCE.id ||
+    arm.id === CODE_ONLY_GUIDANCE.id ||
     SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
   )
     return {};

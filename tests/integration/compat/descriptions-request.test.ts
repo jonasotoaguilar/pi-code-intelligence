@@ -436,11 +436,14 @@ test("with the arm off, the owned tools keep their own metadata: byte-identity i
         `${name} keeps the host's own description`,
       );
     }
-    // `edit` now carries one appended sentence advertising `replace_all` (T5, product baseline).
+    // `edit` carries one compact appended sentence advertising the unified path+edits shape;
+    // `replace_all` placement stays in the prompt guideline and parameter schema (not duplicated here).
     const nativeEdit = native.find((tool) => tool.name === "edit")?.description ?? "";
     const editDescription = named(request, "edit")?.description ?? "";
     assert.ok(editDescription.startsWith(nativeEdit), "edit keeps the host's own description as prefix");
-    assert.match(editDescription, /replace_all/, "the appended sentence advertises replace_all");
+    assert.match(editDescription, /path \+ edits\[\]/, "the appended sentence advertises path + edits[]");
+    assert.match(editDescription, /rewrite/, "the appended sentence points multi-file work to rewrite");
+    assert.equal(editDescription.includes("replace_all"), false, "replace_all is not duplicated in the description");
     // `bash` is owned in a different way: its declaration carries the owned purpose clause in
     // either arm (T8), while the seam's sentence still follows the arm and is absent here. Its own
     // metadata is also the `<tools>` line, which no arm controls.

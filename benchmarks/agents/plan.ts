@@ -6,6 +6,7 @@ import {
   TOOL_GUIDANCE_MATRIX_ARMS,
   AUTOTEST_POLICY_ARMS,
   CODE_MODE_ARMS,
+  CODEMODE_GUIDANCE_ARMS,
   K_ARM_REFUSALS,
   MEASURABLE_K_ARMS,
   PROMPT_ARMS,
@@ -143,7 +144,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     arms: [armById("A"), armById("S")],
     // The search-adoption experiments (and the CIE strict arm SC) are selectable here without
     // changing the default A/S plan.
-    selectableArms: [PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS],
+    selectableArms: [PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS],
   },
   tooling: {
     name: "tooling",
@@ -160,6 +161,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...CONTEXT_GATE_MATRIX_ARMS,
       ...TOOL_GUIDANCE_MATRIX_ARMS,
       ...CODE_MODE_ARMS,
+      ...CODEMODE_GUIDANCE_ARMS,
     ],
   },
 };

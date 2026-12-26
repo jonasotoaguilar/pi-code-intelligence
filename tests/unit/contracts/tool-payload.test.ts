@@ -84,11 +84,16 @@ function payloadBytes(surface: Surface): number {
  * required `path` plus optional `reads` (1-10 same-file operations), with legacy top-level
  * forms normalized in `prepareArguments`. read delta 1144 -> 871.
  * read 871 + grep 54 + edit 1152 + bash 460 = 2537; budget lowered to 2553.
+ *
+ * Prompt-surface trim (S2/S3): edit description append shortened (-204: 948), read `reads` param
+ * description shrunk (-152) with guideline multi-file guidance (+62 net, tail-footer sentence removed:
+ * 781), bash guideline purpose duplication removed (-25: 435).
+ * read 781 + grep 54 + edit 948 + bash 435 = 2218; budget lowered to 2234.
  */
-const TOTAL_BUDGET_BYTES = 2553;
-const EXPECTED_TOTAL_BYTES = 2537;
+const TOTAL_BUDGET_BYTES = 2234;
+const EXPECTED_TOTAL_BYTES = 2218;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 871, grep: 54, edit: 1152, bash: 460 } as const;
+const EXPECTED_DELTAS = { read: 781, grep: 54, edit: 948, bash: 435 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {
@@ -135,7 +140,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "871 + 54 + 1152 + 460 = 2537");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "781 + 54 + 948 + 435 = 2218");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,

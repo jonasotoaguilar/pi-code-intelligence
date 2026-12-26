@@ -55,6 +55,12 @@ describe("edit contract", () => {
     assert.equal(/files\[\]/.test(joined), false);
     const section = editSection();
     assert.ok(section.includes(EDIT_PROMPT_SNIPPET), "the contract quotes the shipped snippet");
+    for (const guideline of EDIT_PROMPT_GUIDELINES) {
+      assert.ok(section.includes(guideline), "the contract quotes the shipped guideline");
+    }
+    const tool = createEditReplacementTool({}) as unknown as { description: string };
+    assert.ok(tool.description.endsWith(" One file per call (path + edits[]); use rewrite for multi-file changes."), "shipped description append is the compact sentence");
+    assert.ok(section.includes("One file per call (path + edits[]); use rewrite for multi-file changes."), "the contract quotes the shipped description append");
   });
 
   test("validation refusals are quoted in the contract", () => {
