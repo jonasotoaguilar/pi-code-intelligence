@@ -155,6 +155,32 @@ const EXIT_TIMEOUT_MS = 5_000;
 const EXIT_STOPPED = 3;
 const EXIT_REFUSED = 2;
 
+/** Safety margin on the predictive budget forecast: projected remaining cost is inflated by 20%. */
+export const BUDGET_FORECAST_MARGIN = 1.2;
+
+/**
+ * Predictive budget stop: `spent + mean-per-completed-cell * remaining * margin > budget`.
+ * The mean (spent / completed cells), not the most expensive observed cell, so one costly
+ * cell in a suite of otherwise cheap ones does not stop a run whose projected total fits.
+ * With zero completed cells there is no mean, so the forecast never stops the first cell
+ * (no NaN/Infinity behaviour); the hard stop on actual spend still guards every later cell.
+ */
+export function budgetForecastExceedsBudget(
+  spent: number,
+  completedCells: number,
+  remainingCells: number,
+  budget: number | undefined,
+): boolean {
+  if (budget === undefined || completedCells <= 0 || remainingCells <= 0) {
+    return false;
+  }
+  const meanPerCell = spent / completedCells;
+  if (!(meanPerCell > 0) || !Number.isFinite(meanPerCell)) {
+    return false;
+  }
+  return spent + meanPerCell * remainingCells * BUDGET_FORECAST_MARGIN > budget;
+}
+
 export interface PreparedRun {
   readonly worktree: string;
   readonly agentDir: string;
@@ -987,8 +1013,6 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
   let stopped: PilotStop = "completed";
   let spentUsd = 0;
   let spentTokens = 0;
-  let observedCellUsd = 0;
-  let observedCellTokens = 0;
 
   const writeAggregate = (stop: PilotStop): void => {
     const aggregate: PilotAggregate = {
@@ -1056,14 +1080,13 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       stopped = "attempts";
       break;
     }
-    const usdOverrun =
-      options.budgetUsd !== undefined &&
-      observedCellUsd > 0 &&
-      spentUsd + observedCellUsd * remaining > options.budgetUsd;
-    const tokenOverrun =
-      options.budgetTokens !== undefined &&
-      observedCellTokens > 0 &&
-      spentTokens + observedCellTokens * remaining > options.budgetTokens;
+    const usdOverrun = budgetForecastExceedsBudget(spentUsd, results.length, remaining, options.budgetUsd);
+    const tokenOverrun = budgetForecastExceedsBudget(
+      spentTokens,
+      results.length,
+      remaining,
+      options.budgetTokens,
+    );
     if (usdOverrun || tokenOverrun) {
       stopped = "budget";
       break;
@@ -1098,19 +1121,17 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
     const cellTokens = result.metrics.usage.total;
     spentUsd += cellUsd;
     spentTokens += cellTokens;
-    observedCellUsd = Math.max(observedCellUsd, cellUsd);
-    observedCellTokens = Math.max(observedCellTokens, cellTokens);
 
     if (options.budgetUsd !== undefined && result.metrics.usage.costUsd === undefined) {
       // A dollar cap cannot be enforced when the provider reports no cost.
       stopped = "budget";
       break;
     }
-    if (options.budgetUsd !== undefined && spentUsd > options.budgetUsd) {
+    if (options.budgetUsd !== undefined && spentUsd >= options.budgetUsd) {
       stopped = "budget";
       break;
     }
-    if (options.budgetTokens !== undefined && spentTokens > options.budgetTokens) {
+    if (options.budgetTokens !== undefined && spentTokens >= options.budgetTokens) {
       stopped = "budget";
       break;
     }
