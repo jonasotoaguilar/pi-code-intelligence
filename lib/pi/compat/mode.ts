@@ -25,6 +25,8 @@ export interface ToolOwner {
   readonly name: string;
   /** The source path the host reported for the tool; absent when it reported none. */
   readonly path?: string;
+  /** The exposure the host reported, when it reported one. */
+  readonly exposure?: string;
 }
 
 /**
@@ -79,7 +81,13 @@ export function readToolInventory(host: unknown): ToolInventoryRead {
       return { status: "unknown", detail: `${UNREPORTED} (an entry has no tool name)` };
     }
     const path = sourcePathOf(entry);
-    owners.push(path === undefined ? { name } : { name, path });
+    const exposureRaw = (entry as { exposure?: unknown }).exposure;
+    const exposure = typeof exposureRaw === "string" && exposureRaw.length > 0 ? exposureRaw : undefined;
+    owners.push({
+      name,
+      ...(path === undefined ? {} : { path }),
+      ...(exposure === undefined ? {} : { exposure }),
+    });
   }
   return { status: "known", owners: Object.freeze(owners) };
 }
@@ -113,6 +121,10 @@ export interface ReplacementGateReport {
   readonly reason: string;
   /** Same-name tools this package registered under the gate; empty when it declined. */
   readonly registered: readonly string[];
+  /** Same-name tools registered hidden (`exposure: "hidden"`) under the gate. */
+  readonly hidden?: readonly string[];
+  /** Requested hidden names left native, with the reason each was skipped. */
+  readonly hiddenSkipped?: readonly ReplacementSkipReport[];
   /** Requested names left native, with the reason each one was skipped. */
   readonly skipped: readonly ReplacementSkipReport[];
 }
@@ -124,6 +136,10 @@ export interface IntegrationModeReport {
   readonly configured: IntegrationMode;
   /** Native names this package owns in the host inventory: the replacement, when there is one. */
   readonly replaced: readonly string[];
+  /** Native names this package owns hidden: registered same-name, absent from every catalog. */
+  readonly hidden: readonly string[];
+  /** Requested hidden names the gate left native, with reasons. */
+  readonly hiddenSkipped: readonly ReplacementSkipReport[];
   /** Native names another owner still holds, in the host's native order. */
   readonly preserved: readonly string[];
   /** Why the report says what it says; bounded, and shown by `doctor` when it is not the plain case. */
@@ -146,7 +162,16 @@ export function reportIntegrationMode(
   const gate = replacement === undefined ? {} : { replacement };
   const inventory = readToolInventory(host);
   if (inventory.status === "unknown") {
-    return { mode: "unknown", configured, replaced: [], preserved: [], reason: inventory.detail, ...gate };
+    return {
+      mode: "unknown",
+      configured,
+      replaced: [],
+      hidden: [],
+      hiddenSkipped: replacement?.hiddenSkipped ?? [],
+      preserved: [],
+      reason: inventory.detail,
+      ...gate,
+    };
   }
 
   const ownerOf = new Map<string, ToolOwner>();
@@ -155,19 +180,36 @@ export function reportIntegrationMode(
       ownerOf.set(owner.name, owner);
     }
   }
-  const replaced = NATIVE_TOOL_NAMES.filter((name) => isOwnPath(ownerOf.get(name)?.path));
+  const gateHidden = new Set(replacement?.hidden ?? []);
+  const isHiddenName = (name: string): boolean => {
+    const owner = ownerOf.get(name);
+    return (
+      isOwnPath(owner?.path) &&
+      (owner?.exposure === "hidden" || gateHidden.has(name))
+    );
+  };
+  const hidden = NATIVE_TOOL_NAMES.filter(isHiddenName);
+  const replaced = NATIVE_TOOL_NAMES.filter(
+    (name) => isOwnPath(ownerOf.get(name)?.path) && !hidden.includes(name as (typeof hidden)[number]),
+  );
+  const hiddenSkipped = replacement?.hiddenSkipped ?? [];
   const preserved = NATIVE_TOOL_NAMES.filter((name) => {
     const owner = ownerOf.get(name);
     return owner !== undefined && !isOwnPath(owner.path);
   });
+  const extra = { hidden, hiddenSkipped };
 
-  if (replaced.length > 0) {
+  if (replaced.length > 0 || hidden.length > 0) {
+    const parts: string[] = [];
+    if (replaced.length > 0) parts.push(`actively replaces ${replaced.join(", ")}`);
+    if (hidden.length > 0) parts.push(`hidden: ${hidden.join(", ")}`);
     return {
       mode: "replacement",
       configured,
       replaced,
       preserved,
-      reason: `this package owns ${replaced.join(", ")} in the host tool inventory`,
+      reason: `this package ${parts.join("; ")} in the host tool inventory`,
+      ...extra,
       ...gate,
     };
   }
@@ -179,6 +221,7 @@ export function reportIntegrationMode(
       configured,
       replaced,
       preserved,
+      ...extra,
       reason:
         `replacement was requested for ${requested.join(", ")} but this package registered no ` +
         `same-name tool${describeGate(replacement)}; the session runs augmented`,
@@ -191,6 +234,7 @@ export function reportIntegrationMode(
     configured,
     replaced,
     preserved,
+    ...extra,
     reason: `configuration selects ${configured} and this package registered no same-name tool`,
     ...gate,
   };

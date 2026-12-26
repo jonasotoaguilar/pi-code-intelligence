@@ -79,6 +79,14 @@ export interface DeclaredTool {
   readonly description: string;
   /** Sorted property names of the declared parameter schema. */
   readonly parameterKeys: readonly string[];
+  /** UTF-8 byte length of the captured declaration's serialized `parameters`; absent when the declaration carried none (never 0 for unobserved). */
+  readonly parametersBytes?: number;
+  /** sha256 hex of the same serialized `parameters`; absent under the same condition as `parametersBytes`. */
+  readonly parametersHash?: string;
+  /** UTF-8 byte length of the captured declaration's serialized `outputSchema`; absent when the declaration carried none (never 0 for unobserved). */
+  readonly outputSchemaBytes?: number;
+  /** sha256 hex of the same serialized `outputSchema`; absent under the same condition as `outputSchemaBytes`. */
+  readonly outputSchemaHash?: string;
 }
 
 /** One message as the probe records it: bounded text plus a digest of the whole message. */
@@ -118,7 +126,11 @@ export interface ProbeRecord {
   readonly declaredTools?: readonly DeclaredTool[];
   readonly systemPrompt?: string;
   readonly systemPromptHash?: string;
+  /** UTF-8 byte length of the full leading system prompt (the recorded `systemPrompt` text stays truncated). */
+  readonly systemPromptBytes?: number;
   readonly payloadKeys?: readonly string[];
+  /** UTF-8 byte length of the final mock-capture payload object this recorder saw; absent when it could not be serialized. This is a faux-provider capture, never a real provider's wire bytes. */
+  readonly payloadBytes?: number;
   /** True when the `before_provider_request` handler returned a replacement payload. */
   readonly payloadReplacementReturned?: boolean;
   /** True when the transport received a payload carrying `PAYLOAD_REWRITE_MARKER`. */
@@ -263,25 +275,59 @@ function parameterKeysOf(schema: unknown): string[] {
 }
 
 /**
+ * Serialized size and digest of a captured declaration field, or `undefined` when the field is
+ * absent or cannot be serialized. Sizes and digests only — raw schemas never enter the record.
+ */
+function serializedSize(value: unknown): { readonly bytes: number; readonly hash: string } | undefined {
+  if (value === undefined) return undefined;
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+  if (typeof json !== "string") return undefined;
+  return { bytes: Buffer.byteLength(json, "utf8"), hash: hashOf(json) };
+}
+
+/** UTF-8 byte length only, for values whose digest is not recorded (the mock-capture payload). */
+function serializedBytes(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+  return typeof json === "string" ? Buffer.byteLength(json, "utf8") : undefined;
+}
+
+/**
  * The tool declarations a request carries, resolved exactly as Pi's own transports resolve them,
  * so a `prepareLoadout` change to a declaration is what this record reports.
  */
 function describeDeclaredTools(messages: readonly unknown[]): DeclaredTool[] {
-  return getCurrentTools(messages as unknown as Message[]).map((tool) => ({
-    name: tool.name,
-    description: tool.description.slice(0, MAX_TEXT),
-    parameterKeys: parameterKeysOf(tool.parameters),
-  }));
+  return getCurrentTools(messages as unknown as Message[]).map((tool) => {
+    const parameters = serializedSize(tool.parameters);
+    const outputSchema = serializedSize((tool as { readonly outputSchema?: unknown }).outputSchema);
+    return {
+      name: tool.name,
+      description: tool.description.slice(0, MAX_TEXT),
+      parameterKeys: parameterKeysOf(tool.parameters),
+      ...(parameters === undefined ? {} : { parametersBytes: parameters.bytes, parametersHash: parameters.hash }),
+      ...(outputSchema === undefined ? {} : { outputSchemaBytes: outputSchema.bytes, outputSchemaHash: outputSchema.hash }),
+    };
+  });
 }
 
 /** The leading prompt a transport without mid-conversation system messages sends. */
-function leadingPrompt(messages: readonly unknown[]): { text: string; hash: string } {
+function leadingPrompt(messages: readonly unknown[]): { text: string; hash: string; bytes: number } {
   const first = messages[0];
   if (typeof first !== "object" || first === null || (first as { role?: unknown }).role !== "system") {
-    return { text: "", hash: hashOf("") };
+    return { text: "", hash: hashOf(""), bytes: 0 };
   }
   const text = getSystemMessageText(first as Parameters<typeof getSystemMessageText>[0]);
-  return { text: text.slice(0, MAX_TEXT), hash: hashOf(text) };
+  return { text: text.slice(0, MAX_TEXT), hash: hashOf(text), bytes: Buffer.byteLength(text, "utf8") };
 }
 
 export default function visibilityProbeExtension(pi: ExtensionAPI): void {
@@ -330,10 +376,12 @@ export default function visibilityProbeExtension(pi: ExtensionAPI): void {
       typeof finalPayload === "object" && finalPayload !== null && !Array.isArray(finalPayload)
         ? Object.keys(finalPayload as Record<string, unknown>)
         : [];
+    const payloadBytes = serializedBytes(finalPayload);
     record({
       event: "before_provider_request",
       requestIndex: request,
       payloadKeys: keys,
+      ...(payloadBytes === undefined ? {} : { payloadBytes }),
       payloadReplacementReturned: rewritten,
       payloadReplacementObserved:
         typeof finalPayload === "object" &&
@@ -354,6 +402,7 @@ export default function visibilityProbeExtension(pi: ExtensionAPI): void {
       declaredTools: describeDeclaredTools(collapsed.messages),
       systemPrompt: prompt.text,
       systemPromptHash: prompt.hash,
+      systemPromptBytes: prompt.bytes,
     });
     if (onPayloadEnabled && options?.onPayload !== undefined) {
       // Mirrors Pi's own transports: build the request body, then let the host transform it.

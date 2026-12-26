@@ -1117,6 +1117,34 @@ describe("rewrite tool: huge AST replacements stay bounded (verifier blocker 2)"
   });
 });
 
+describe("rewrite structured-output parity audit (T6c)", () => {
+  test("every outcome's structuredContent is the declared canonical object itself, mirrored in details", async () => {
+    const root = scratchRoot();
+    write(root, "src/alpha.txt", "foo foo\n");
+    const handle = harness(root);
+    // The one declared outputSchema, no alias or gate-on duplicate: rewrite shipped canonical.
+    assert.equal(handle.definition.outputSchema, RewriteToolOutputSchema);
+    const deniedRaw = await execute(handle, { planRef: "unknown-plan" }, root);
+    const denied = structured(deniedRaw);
+    assert.equal(denied.outcome, "denied");
+    assert.equal(deniedRaw["isError"], true);
+    assert.deepEqual(deniedRaw["details"], deniedRaw["structuredContent"]);
+    const previewRaw = await execute(handle, { scope: "src", oldText: "foo", newText: "bar" }, root);
+    const preview = structured(previewRaw);
+    assert.equal(preview.outcome, "preview");
+    assert.deepEqual(previewRaw["details"], previewRaw["structuredContent"]);
+    assert.ok(text(previewRaw).length > 0, "direct compact text is kept beside the object");
+    if (preview.outcome !== "preview" || preview.planRef === undefined) assert.fail("expected a plan");
+    const appliedRaw = await execute(handle, { planRef: preview.planRef }, root);
+    const applied = structured(appliedRaw);
+    assert.equal(applied.outcome, "applied");
+    assert.deepEqual(appliedRaw["details"], appliedRaw["structuredContent"]);
+    assert.equal(appliedRaw["isError"], undefined);
+    assert.equal(textOf(root, "src/alpha.txt"), "bar bar\n");
+    assertNoLeaks(appliedRaw, root);
+  });
+});
+
 describe("rewrite tool refreshes read snapshots on apply (T1)", () => {
   test("snapshots wired through tool deps hash the final applied bytes", async () => {
     const root = scratchRoot();

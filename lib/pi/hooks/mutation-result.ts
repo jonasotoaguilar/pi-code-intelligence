@@ -7,6 +7,12 @@ import Value from "typebox/value";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import {
+  fingerprintDeliveredLines,
+  splitDeliveredLines,
+  type DeliveredFunctions,
+} from "../../context/delivered-functions.ts";
+import type { EvidenceRegistry } from "../../context/evidence/registry.ts";
+import {
   READ_SNAPSHOT_MAX_BYTES,
   resolveSnapshotPath,
   type ReadSnapshots,
@@ -294,6 +300,162 @@ export interface MutationResultHookOptions {
    * refresh in-tool and never invoke this. A throwing callback is swallowed.
    */
   onNativeWrite?: NativeWriteSnapshotRefresh;
+  /**
+   * T8: session evidence registry invalidated (per proven file) on every proven mutation
+   * fact — including each edited file of a partial rewrite — and, gate-on only, minted
+   * for verified whole-file Write / single-range Edit results (see `mintVerifiedMutationEvidence`).
+   */
+  evidence?: EvidenceRegistry;
+  /** T8: shipped delivered-block registry cleared per proven mutated file. */
+  delivered?: DeliveredFunctions;
+  /** `features.contextReuse`; minting requires it true. Invalidation is gate-independent. */
+  contextReuse?: () => boolean;
+  /** Nested/codemode call ids: their args are not model-visible, so they never mint. */
+  isNestedCall?: (toolCallId: string) => boolean;
+}
+
+/** Session/branch ids from a hook context, with the tools' `session-unknown`/`main` defaults. */
+function sessionIdsOfValue(value: unknown): { sessionId: string; branchId: string } {
+  try {
+    const manager = (value as { sessionManager?: { getSessionId?: () => unknown; getLeafId?: () => unknown } } | undefined)?.sessionManager;
+    const sessionId = manager?.getSessionId?.();
+    const branchId = manager?.getLeafId?.();
+    return {
+      sessionId: typeof sessionId === "string" && sessionId.length > 0 ? sessionId : "session-unknown",
+      branchId: typeof branchId === "string" && branchId.length > 0 ? branchId : "main",
+    };
+  } catch {
+    return { sessionId: "session-unknown", branchId: "main" };
+  }
+}
+
+/** Bounded read of a file's final bytes (snapshot cap); `undefined` on any failure/over-cap. */
+async function readBoundedFile(path: string, cwd?: string): Promise<string | undefined> {
+  const absolutePath = resolveSnapshotPath(path, cwd);
+  try {
+    const handle = await fsOpen(absolutePath, "r");
+    try {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of handle.createReadStream()) {
+        total += chunk.byteLength;
+        if (total > READ_SNAPSHOT_MAX_BYTES) return undefined;
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks).toString("utf8");
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  if (needle.length === 0) return 0;
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const at = haystack.indexOf(needle, from);
+    if (at < 0) return count;
+    count += 1;
+    from = at + Math.max(1, needle.length);
+  }
+}
+
+/**
+ * T8 verified mutation evidence (conservative subset). Mints ONE evidence record (and its
+ * delivered block) only when every condition is demonstrable from the `tool_result` event
+ * plus the file's final bytes on disk:
+ *
+ * - the result proves a successful single-file `write` or `edit` (rewrite never mints here;
+ *   failed/partial/denied/no-op results prove nothing);
+ * - `features.contextReuse` is on and the call is not nested/codemode (args model-visible);
+ * - the event carries the model-visible args: whole-file `input.content` for write, exactly
+ *   one `{oldText,newText}` edit for edit;
+ * - final bytes hash-prove the args: write content byte-equal to the file, or edit newText
+ *   occurring exactly once with oldText absent (single-range, unambiguous).
+ *
+ * Anything less mints nothing (fail-open to full reads). Exact live limitation: if the host's
+ * `tool_result` event omits `input` args, no evidence is minted — args are never inferred.
+ * Returns whether a record was minted.
+ */
+export async function mintVerifiedMutationEvidence(
+  event: unknown,
+  ctx: unknown,
+  options: {
+    readonly evidence: EvidenceRegistry;
+    readonly delivered?: DeliveredFunctions;
+    readonly contextReuse?: () => boolean;
+    readonly isNestedCall?: (toolCallId: string) => boolean;
+  },
+): Promise<boolean> {
+  try {
+    if (options.contextReuse?.() !== true) return false;
+    const facts = readMutationFacts(event);
+    if (facts === undefined || facts.toolName === "rewrite") return false;
+    const record = event as Record<string, unknown>;
+    const toolCallId = typeof record["toolCallId"] === "string" ? (record["toolCallId"] as string) : "";
+    if (toolCallId.length === 0) return false;
+    const parent = (ctx as { parentToolCallId?: unknown } | undefined)?.parentToolCallId;
+    if ((typeof parent === "string" && parent.length > 0) || options.isNestedCall?.(toolCallId) === true) return false;
+    const input = (record["input"] as Record<string, unknown> | undefined) ?? {};
+    const cwd = cwdOfValue(ctx) ?? cwdOfValue(record);
+    const finalText = await readBoundedFile(facts.path, cwd);
+    if (finalText === undefined) return false;
+    const fileLines = splitDeliveredLines(finalText);
+    let startLine: number;
+    let endLine: number;
+    if (facts.toolName === "write") {
+      const content = input["content"];
+      if (typeof content !== "string" || content !== finalText) return false;
+      if (fileLines.length === 0) return false;
+      startLine = 1;
+      endLine = fileLines.length;
+    } else {
+      const edits = input["edits"];
+      if (!Array.isArray(edits) || edits.length !== 1) return false;
+      const only = edits[0] as Record<string, unknown> | undefined;
+      const oldText = only?.["oldText"];
+      const newText = only?.["newText"];
+      if (typeof oldText !== "string" || typeof newText !== "string" || newText.length === 0 || oldText === newText) return false;
+      if (countOccurrences(finalText, newText) !== 1) return false;
+      if (oldText.length > 0 && countOccurrences(finalText, oldText) !== 0) return false;
+      const at = finalText.indexOf(newText);
+      startLine = splitDeliveredLines(finalText.slice(0, at)).length + 1;
+      endLine = startLine + Math.max(1, splitDeliveredLines(newText).length) - 1;
+      if (endLine > fileLines.length) return false;
+    }
+    const workspace = cwd !== undefined ? resolve(cwd) : resolveSnapshotPath(facts.path, cwd);
+    const absolute = resolveSnapshotPath(facts.path, cwd);
+    const rel = relative(workspace, absolute).split(sep).join("/");
+    if (rel.length === 0 || rel === ".." || rel.startsWith("../")) return false;
+    const { sessionId, branchId } = sessionIdsOfValue(ctx);
+    const evidenceId = options.evidence.record({
+      workspace,
+      path: rel,
+      startLine,
+      endLine,
+      contentHash: fingerprintDeliveredLines(fileLines.slice(startLine - 1, endLine)),
+      sourceTool: facts.toolName,
+      toolCallId,
+      complete: true,
+      freshnessClass: "verified-range",
+      sessionId,
+      branchId,
+      observedInTranscript: true,
+    });
+    if (evidenceId === undefined) return false;
+    options.delivered?.record(workspace, rel, {
+      startLine,
+      endLine,
+      fingerprint: fingerprintDeliveredLines(fileLines.slice(startLine - 1, endLine)),
+      evidenceId,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function cwdOfValue(value: unknown): string | undefined {
@@ -321,6 +483,43 @@ export function registerMutationResultHook(
       if (facts !== undefined) {
         tracker.record(facts);
         const cwd = cwdOfValue(ctx) ?? cwdOfValue(event);
+        // T8: proven facts (incl. each edited file of a partial rewrite; denials/no-ops
+        // produced no fact above) invalidate that file's evidence/delivered/snapshot
+        // state. Hash checks remain as backstop; clearing is the conservative half.
+        if (options.evidence !== undefined || options.delivered !== undefined || (options.snapshots !== undefined && facts.toolName !== "write")) {
+          const { sessionId, branchId } = sessionIdsOfValue(ctx);
+          const workspace = cwd !== undefined ? resolve(cwd) : undefined;
+          for (const fact of all) {
+            try {
+              const absolute = resolveSnapshotPath(fact.path, cwd);
+              const rel = workspace !== undefined ? relative(workspace, absolute).split(sep).join("/") : "";
+              const inside = rel.length > 0 && rel !== ".." && !rel.startsWith("../");
+              if (inside && workspace !== undefined) {
+                options.evidence?.invalidatePath({ workspace, path: rel, sessionId, branchId });
+                options.delivered?.clear(workspace, rel);
+              }
+              if (fact.toolName !== "write") {
+                options.snapshots?.forget(fact.path, cwd);
+              }
+            } catch {
+              // Invalidation bookkeeping never changes the host result.
+            }
+          }
+        }
+        // T8: verified Write / single-range Edit evidence minting (gate-on, non-nested,
+        // final-bytes proven). Runs after invalidation so a mint replaces stale state.
+        if (options.evidence !== undefined && (facts.toolName === "write" || facts.toolName === "edit") && all.length === 1) {
+          try {
+            await mintVerifiedMutationEvidence(event, ctx, {
+              evidence: options.evidence,
+              ...(options.delivered === undefined ? {} : { delivered: options.delivered }),
+              ...(options.contextReuse === undefined ? {} : { contextReuse: options.contextReuse }),
+              ...(options.isNestedCall === undefined ? {} : { isNestedCall: options.isNestedCall }),
+            });
+          } catch {
+            // Minting failure never changes the host result.
+          }
+        }
         if (options.onMutation !== undefined) {
           for (const fact of all) {
             try {

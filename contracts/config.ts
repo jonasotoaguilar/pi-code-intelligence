@@ -10,6 +10,10 @@ import { EXPLORE_CONTENT_VALUES } from "./tools.ts";
 
 export const NATIVE_TOOL_NAMES = ["read", "grep", "bash", "edit", "write", "find", "ls"] as const;
 
+/** Native names `integration.hideTools` may consolidate out of the model-facing catalogs (T7). */
+export const HIDEABLE_TOOL_NAMES = ["grep", "find", "ls"] as const;
+export type HideableToolName = (typeof HIDEABLE_TOOL_NAMES)[number];
+
 const roleName = Type.String({ pattern: "^[a-z][a-z0-9_-]{0,63}$" });
 const routingKey = Type.String({ minLength: 1, maxLength: 200 });
 const strict = { additionalProperties: false } as const;
@@ -20,6 +24,9 @@ const integration = Type.Object(
   {
     mode: Type.Union([Type.Literal("additive"), Type.Literal("augmented"), Type.Literal("replacement")]),
     replaceTools: Type.Array(Type.Enum(NATIVE_TOOL_NAMES), {
+      uniqueItems: true,
+    }),
+    hideTools: Type.Array(Type.Enum(HIDEABLE_TOOL_NAMES), {
       uniqueItems: true,
     }),
   },
@@ -43,6 +50,19 @@ const features = Type.Object(
     explore: Type.Boolean(),
     /** Product baseline (unified-search-baseline S4-S5): the unified `search` tool ships on; an explicit layer may pin it off. */
     search: Type.Boolean(),
+    /**
+     * Typed search operations (T5 base, default off): when on, `search` publishes the flat
+     * `queries` operations surface instead of query-first routing. Off: the shipped
+     * query-first schema, description and routing byte-identical. Tighten-only in project layers.
+     */
+    searchOperations: Type.Boolean(),
+    /**
+     * Canonical structured tool outputs (T6c, default off): when on, the owned `read`/`edit`
+     * replacements declare a versioned `outputSchema` and emit matching `structuredContent`
+     * alongside the unchanged direct text/details. Off: shipped schemas, descriptions and
+     * payloads byte-identical. Tighten-only in project layers.
+     */
+    structuredToolOutputs: Type.Boolean(),
     recall: Type.Boolean(),
     outputShaping: Type.Boolean(),
     /** Documentation and configuration retrieval; gates the `explore.content` selector. */
@@ -199,7 +219,15 @@ export const ConfigSchema = Type.Object(
   },
   strict,
 );
-export type Config = Static<typeof ConfigSchema>;
+/**
+ * `hideTools` reads as optional in the type so pre-T7 typed integration literals keep compiling;
+ * the shipped default supplies `[]` and every reader treats absence as `[]`.
+ */
+export type Config = Omit<Static<typeof ConfigSchema>, "integration"> & {
+  integration: Omit<Static<typeof integration>, "hideTools"> & {
+    hideTools?: Static<typeof integration>["hideTools"];
+  };
+};
 
 /** A layer sets any subset of the configuration; `schemaVersion` is optional for in-memory overrides. */
 export const ConfigLayerSchema = Type.Object(
@@ -226,7 +254,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
   // delivered-block reuse), `edit` (multi-file `files` and explicit `replace_all`) and `bash`
   // (per-call `workdir`). Every one delegates to the host's own execution when its added form is
   // not used; the pre-registration gate still declines beside Gentle Shell quiet tools.
-  integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
+  integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"], hideTools: [] },
   providers: { structural: "cie", textual: "ripgrep" },
   features: {
     // E02 delivered behind this key: with it on, the owned `read` and the Bash hook add one
@@ -237,6 +265,8 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     incrementalResults: false,
     explore: false,
     search: true,
+    searchOperations: false,
+    structuredToolOutputs: false,
     recall: false,
     outputShaping: false,
     knowledgeRetrieval: false,
@@ -287,9 +317,9 @@ export type LayerValidation = { ok: true; layer: ConfigLayer } | { ok: false; di
 /** Mapping fields whose entries merge by key instead of replacing the whole object. */
 const MAPPING_PATHS: readonly string[] = ["roles.routing", "modelProfiles.routing"];
 /** Settings read once at startup; changing them needs a restart. */
-const STARTUP_ONLY_PATHS = ["integration.mode", "integration.replaceTools"] as const;
+const STARTUP_ONLY_PATHS = ["integration.mode", "integration.replaceTools", "integration.hideTools"] as const;
 /** Project files may never change who owns a tool. */
-const PROJECT_OWNERSHIP_PATHS: readonly string[] = ["integration.mode", "integration.replaceTools"];
+const PROJECT_OWNERSHIP_PATHS: readonly string[] = ["integration.mode", "integration.replaceTools", "integration.hideTools"];
 /** Legacy feature keys intentionally left outside the tighten-only feature list. */
 const PROJECT_FEATURE_TIGHTEN_ALLOWLIST = new Set(["augmentation", "prefetch", "failureRetrieval", "incrementalResults"]);
 /** Project files may turn these off but never on: they widen what is stored or exposed. */
@@ -463,6 +493,26 @@ function setPath(target: Record<string, unknown>, path: string, value: unknown):
 
 function crossCheck(config: Config): ConfigIssue[] {
   const { mode, replaceTools } = config.integration;
+  const hideTools = config.integration.hideTools ?? [];
+  const hideIssues: ConfigIssue[] = [];
+  if (mode !== "replacement" && hideTools.length > 0) {
+    hideIssues.push({
+      path: "integration.hideTools",
+      code: "conflict",
+      message: `integration.hideTools is only valid with mode "replacement" (mode is "${mode}").`,
+    });
+  }
+  const overlap = hideTools.filter((name) => replaceTools.includes(name));
+  if (overlap.length > 0) {
+    hideIssues.push({
+      path: "integration.hideTools",
+      code: "conflict",
+      message:
+        `integration.hideTools cannot also list ${overlap.join(", ")}: a name in integration.replaceTools stays ` +
+        "actively replaced and declared; remove it from one list.",
+    });
+  }
+  if (hideIssues.length > 0) return hideIssues;
   if (mode === "replacement" && replaceTools.length === 0) {
     return [
       {

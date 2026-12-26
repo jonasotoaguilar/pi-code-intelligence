@@ -8,6 +8,7 @@ import { after, describe, test } from "node:test";
 import { registerCodeIntelligence, structuralProviders, type RegisterOptions } from "../../../lib/pi/index.ts";
 import type { ContextEngineCallInfo } from "../../../lib/intelligence/context/engine.ts";
 import { resolveConfig } from "../../../contracts/config.ts";
+import { EditStructuredResultSchema, ReadStructuredResultSchema } from "../../../contracts/tools.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
 import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
@@ -277,6 +278,7 @@ function promptEvent(): Record<string, unknown> {
 
 interface RegisteredTool {
   name: string;
+  exposure?: string;
   execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<Record<string, unknown>>;
 }
 
@@ -381,6 +383,52 @@ describe("extension wiring", () => {
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
   });
 
+  test("features.searchOperations swaps the registered search surface; default stays query-first", async () => {
+    const plain = await harness(true);
+    await emit(plain.host, "session_start", { type: "session_start", reason: "startup" }, plain.ctx);
+    const plainSearch = tools(plain.host).find((candidate) => candidate.name === "search");
+    assert.ok(plainSearch);
+    const plainParams = (plainSearch as unknown as { parameters: { properties: Record<string, unknown> } }).parameters;
+    assert.ok("query" in plainParams.properties, "gate off publishes query");
+    assert.equal("queries" in plainParams.properties, false, "gate off publishes no queries surface");
+
+    const gated = await harness(true);
+    await configure(gated.agentDir, { features: { search: true, searchOperations: true } });
+    await emit(gated.host, "session_start", { type: "session_start", reason: "startup" }, gated.ctx);
+    const gatedSearch = tools(gated.host).find((candidate) => candidate.name === "search");
+    assert.ok(gatedSearch);
+    const gatedParams = (gatedSearch as unknown as { parameters: { properties: Record<string, unknown>; required?: string[] } }).parameters;
+    assert.ok("queries" in gatedParams.properties, "gate on publishes the operations surface");
+    assert.equal("query" in gatedParams.properties, false, "gate on publishes no query-first field");
+    assert.deepEqual(gatedParams.required, ["queries"]);
+  });
+
+  test("features.structuredToolOutputs swaps read/edit output schemas at the composition; default stays native", async () => {
+    const plain = await harness(true);
+    await emit(plain.host, "session_start", { type: "session_start", reason: "startup" }, plain.ctx);
+    const plainRead = tools(plain.host).find((c) => c.name === "read") as unknown as { outputSchema?: unknown } | undefined;
+    const plainEdit = tools(plain.host).find((c) => c.name === "edit") as unknown as { outputSchema?: unknown } | undefined;
+    assert.ok(plainRead, "read replacement registered");
+    assert.notEqual(plainRead.outputSchema, ReadStructuredResultSchema, "gate off keeps the host read outputSchema");
+    assert.notEqual(plainEdit?.outputSchema, EditStructuredResultSchema, "gate off keeps the host edit outputSchema");
+
+    const gated = await harness(true);
+    await configure(gated.agentDir, { features: { structuredToolOutputs: true } });
+    await writeFile(join(gated.cwd, "sample.txt"), "ALPHA\nBETA\n", "utf8");
+    await emit(gated.host, "session_start", { type: "session_start", reason: "startup" }, gated.ctx);
+    const gatedRead = tools(gated.host).find((c) => c.name === "read") as unknown as {
+      outputSchema?: unknown;
+      execute(id: string, params: unknown, signal?: unknown, onUpdate?: unknown, ctx?: unknown): Promise<Record<string, unknown>>;
+    } | undefined;
+    const gatedEdit = tools(gated.host).find((c) => c.name === "edit") as unknown as { outputSchema?: unknown } | undefined;
+    assert.equal(gatedRead?.outputSchema, ReadStructuredResultSchema, "gate on declares the canonical read schema");
+    assert.equal(gatedEdit?.outputSchema, EditStructuredResultSchema, "gate on declares the canonical edit schema");
+    const result = await gatedRead!.execute("call-structured", { path: "sample.txt" }, undefined, undefined, gated.ctx);
+    const sc = result["structuredContent"] as Record<string, unknown> | undefined;
+    assert.equal(sc?.["schemaVersion"], "read-structured.v1");
+    assert.match(JSON.stringify(result["content"]), /ALPHA/, "direct text is kept beside the object");
+  });
+
   test("the removed Codemode batch companion is never registered, and search still registers and answers", async () => {
     const { host, ctx } = await harness(true);
     (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [
@@ -449,6 +497,51 @@ describe("extension wiring", () => {
     assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "denied");
     assert.equal(applied["isError"], true);
     assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("hideTools registers hidden same-name grep/find/ls under the gate, and nothing when it declines", async () => {
+    async function registerWith(env: Record<string, string | undefined>): Promise<Array<RegisteredTool>> {
+      const root = await mkdtemp(join(tmpdir(), "pi-ci-hide-tools-"));
+      roots.push(root);
+      const agentDir = join(root, "agent");
+      const cwd = join(root, "project");
+      await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+      await mkdir(cwd, { recursive: true });
+      await writeFile(
+        join(agentDir, "code-intelligence", "config.json"),
+        JSON.stringify({
+          integration: { mode: "replacement", replaceTools: ["read"], hideTools: ["grep", "find", "ls"] },
+          features: { search: false, rewrite: false },
+        }),
+        "utf8",
+      );
+      const host = createFakeHost();
+      const previous = new Map<string, string | undefined>();
+      for (const name of ["PI_PROGRAM_STATUS_APP", "GENTLE_PI_QUIET_TOOLS"]) {
+        previous.set(name, process.env[name]);
+        if (env[name] === undefined) delete process.env[name];
+        else process.env[name] = env[name];
+      }
+      try {
+        registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir });
+      } finally {
+        for (const [name, value] of previous) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+      return tools(host);
+    }
+    const allowed = await registerWith({ GENTLE_PI_QUIET_TOOLS: "0" });
+    for (const name of ["grep", "find", "ls"]) {
+      const tool = allowed.filter((c) => c.name === name);
+      assert.equal(tool.length, 1, `${name} registered once`);
+      assert.equal(tool[0]?.exposure, "hidden", `${name} is hidden`);
+    }
+    const declined = await registerWith({ PI_PROGRAM_STATUS_APP: "gentle-shell" });
+    for (const name of ["grep", "find", "ls"]) {
+      assert.equal(declined.some((c) => c.name === name), false, `${name} stays native when the gate declines`);
+    }
   });
 
   test("tree navigation and compaction clear context-reuse evidence so a re-read delivers in full", async () => {

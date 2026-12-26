@@ -25,6 +25,7 @@ import { createGrepReplacementTool } from "../../../../lib/pi/tools/grep.ts";
 import { createReadReplacementTool } from "../../../../lib/pi/tools/read.ts";
 import { createRecallTool } from "../../../../lib/pi/tools/recall.ts";
 import { createRewriteTool } from "../../../../lib/pi/tools/rewrite-tool.ts";
+import { createSearchTool } from "../../../../lib/pi/tools/search.ts";
 import { createTestEvidenceTool } from "../../../../lib/pi/tools/test-evidence.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 
@@ -68,6 +69,9 @@ function registeredSchemas(): RegisteredSchema[] {
     schemaOf(createRecallTool({ recallService: () => undefined })),
     schemaOf(createTestEvidenceTool({ enabled: () => false, store: () => undefined, workspaceId: () => undefined })),
     schemaOf(createRewriteTool({ activeWorkspace: async () => undefined }).definition),
+    // Both `search` surfaces: query-first (gate off) and typed operations (gate on).
+    schemaOf(createSearchTool({ resolveWorkspace: unresolvedWorkspace })),
+    schemaOf(createSearchTool({ resolveWorkspace: unresolvedWorkspace, searchOperations: true })),
   ];
 }
 
@@ -89,6 +93,24 @@ function tildePaths(value: unknown, at = "$"): string[] {
     ...tildePaths(child, `${at}.${key}`),
   ]);
 }
+
+describe("search outputSchema roots stay flat strict objects (T6b)", () => {
+  test("gate-off ExploreResult and gate-on canonical operations schemas have no root union", () => {
+    const off = createSearchTool({ resolveWorkspace: unresolvedWorkspace }) as unknown as { outputSchema?: unknown };
+    const on = createSearchTool({ resolveWorkspace: unresolvedWorkspace, searchOperations: true }) as unknown as { outputSchema?: unknown };
+    for (const [name, schema] of [["gate-off", off.outputSchema], ["gate-on", on.outputSchema]] as const) {
+      const root = schema as Record<string, unknown>;
+      assert.equal(root["type"], "object", `${name} output root type`);
+      assert.equal(root["additionalProperties"], false, `${name} output root strict`);
+      for (const kw of ROOT_KEYWORDS) assert.equal(kw in root, false, `${name} output root ${kw}`);
+      assert.deepEqual(tildePaths(JSON.parse(JSON.stringify(root))), [], `${name} output serialised keys`);
+    }
+    const onProps = (on.outputSchema as Record<string, unknown>)["properties"] as Record<string, unknown>;
+    assert.deepEqual(Object.keys(onProps).sort(), ["blocks", "coverage", "message", "outcome", "queries", "schemaVersion", "scope"]);
+    const offProps = (off.outputSchema as Record<string, unknown>)["properties"] as Record<string, unknown>;
+    assert.deepEqual(Object.keys(offProps).sort(), ["coverage", "groups", "intent", "message", "outcome", "query", "scope"]);
+  });
+});
 
 describe("every registered tool input schema is a plain object at its root", () => {
   const schemas = registeredSchemas();

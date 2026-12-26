@@ -186,6 +186,239 @@ export const EXPLORE_EMPTY_STATEMENT =
   "Empty means no matching evidence within scope/coverage, not proof of absence.";
 
 /* -------------------------------------------------------------------------- */
+/* search operations: canonical structured result (T6b, gate-on only)          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The versioned canonical result for gate-on typed `search` operations (T6a/T6b). One flat
+ * strict object at the root (never a union): the declared `outputSchema` of the gate-on
+ * surface, so every gate-on route — text, glob, directory, symbol, single or multi — emits
+ * `structuredContent` matching this schema and a Code Mode script receives this object with
+ * the lanes' full evidence, while the direct model-facing text stays the compact/hybrid
+ * rendering. Gate-off/query-first keeps {@link ExploreResultSchema} unchanged.
+ *
+ * Evidence blocks never fabricate a range: `range` is present only for evidence a producer
+ * located on a line (a text match or a structural item); path-only evidence (glob,
+ * directory, files-with-matches, counts) carries no `range` key at all. `found` counts the
+ * blocks a lane produced, `delivered` the subset present in the direct text; query ids
+ * (`Q1`..) are local to one multi-operation call. Errors under the gate carry this object
+ * with the lane's `outcome`/`message` (a fulfilled object in Code Mode, `isError` kept
+ * direct) — except a pre-routing validation refusal, which answers text-only exactly as
+ * gate-off validation does.
+ */
+export const SEARCH_OPERATIONS_RESULT_SCHEMA_VERSION = "search-operations.v1" as const;
+
+export const SEARCH_OPERATIONS_RESULT_OUTCOMES = ["found", "empty", "partial", "denied", "error"] as const;
+export const SearchOperationsResultOutcomeSchema = Type.Enum(SEARCH_OPERATIONS_RESULT_OUTCOMES);
+export type SearchOperationsResultOutcome = Static<typeof SearchOperationsResultOutcomeSchema>;
+
+export const SEARCH_OPERATION_QUERY_OUTCOMES = [
+  "found", "empty", "partial", "denied", "error", "cancelled", "timeout",
+] as const;
+export const SearchOperationQueryOutcomeSchema = Type.Enum(SEARCH_OPERATION_QUERY_OUTCOMES);
+export type SearchOperationQueryOutcome = Static<typeof SearchOperationQueryOutcomeSchema>;
+
+export const SEARCH_OPERATION_MODES = [
+  "text", "path", "symbol", "callers", "impact", "flow", "related", "tests", "question",
+] as const;
+export const SearchOperationModeSchema = Type.Enum(SEARCH_OPERATION_MODES);
+export type SearchOperationMode = Static<typeof SearchOperationModeSchema>;
+
+export const SearchOperationTypeSchema = Type.Enum(["text", "glob", "directory", "symbol"]);
+export type SearchOperationTypeName = Static<typeof SearchOperationTypeSchema>;
+
+export const SearchOperationsCoverageSchema = Type.Object(
+  {
+    completeness: EvidenceCompletenessSchema,
+    unresolved: Type.Array(Type.String()),
+    limits: Type.Array(Type.String()),
+    truncated: Type.Boolean(),
+    estimatedTokens: Type.Integer({ minimum: 0 }),
+  },
+  strict,
+);
+export type SearchOperationsCoverage = Static<typeof SearchOperationsCoverageSchema>;
+
+export const SearchOperationQueryResultSchema = Type.Object(
+  {
+    queryId: nonEmpty,
+    type: SearchOperationTypeSchema,
+    mode: SearchOperationModeSchema,
+    label: nonEmpty,
+    outcome: SearchOperationQueryOutcomeSchema,
+    /** Evidence blocks this lane produced (after consolidation), before any budget cliff. */
+    found: Type.Integer({ minimum: 0 }),
+    /** Of those, the blocks present in the direct model-facing text. */
+    delivered: Type.Integer({ minimum: 0 }),
+    isError: Type.Optional(Type.Boolean()),
+    message: Type.Optional(nonEmpty),
+    coverage: SearchOperationsCoverageSchema,
+  },
+  strict,
+);
+export type SearchOperationQueryResult = Static<typeof SearchOperationQueryResultSchema>;
+
+export const SearchOperationBlockRangeSchema = Type.Object(
+  {
+    startLine: Type.Integer({ minimum: 1 }),
+    endLine: Type.Integer({ minimum: 1 }),
+  },
+  strict,
+);
+export type SearchOperationBlockRange = Static<typeof SearchOperationBlockRangeSchema>;
+
+export const SearchOperationsResultSchema = Type.Object(
+  {
+    schemaVersion: Type.Literal(SEARCH_OPERATIONS_RESULT_SCHEMA_VERSION),
+    outcome: SearchOperationsResultOutcomeSchema,
+    /** Present only when the call was restricted to a scope. */
+    scope: Type.Optional(nonEmpty),
+    queries: Type.Array(SearchOperationQueryResultSchema),
+    /**
+     * Consolidated evidence blocks, full (pre-cliff) for script consumers: a block is
+     * `delivered` only when it reached the direct text. Path-only blocks have no `range`.
+     */
+    blocks: Type.Array(
+      Type.Object(
+        {
+          path: nonEmpty,
+          range: Type.Optional(SearchOperationBlockRangeSchema),
+          lines: Type.Array(Type.String()),
+          symbols: Type.Array(Type.String()),
+          queryIds: Type.Array(nonEmpty),
+          provenance: Type.Array(ExploreProvenanceSchema),
+          delivered: Type.Boolean(),
+        },
+        strict,
+      ),
+    ),
+    coverage: Type.Object(
+      {
+        completeness: EvidenceCompletenessSchema,
+        unresolved: Type.Array(Type.String()),
+        limits: Type.Array(Type.String()),
+        truncated: Type.Boolean(),
+        estimatedTokens: Type.Integer({ minimum: 0 }),
+        deadlineMs: Type.Integer({ minimum: 1 }),
+      },
+      strict,
+    ),
+    message: Type.Optional(nonEmpty),
+  },
+  strict,
+);
+export type SearchOperationsResult = Static<typeof SearchOperationsResultSchema>;
+export type SearchOperationBlock = SearchOperationsResult["blocks"][number];
+
+/* -------------------------------------------------------------------------- */
+/* read/edit: canonical structured outputs (T6c, gate-on only)                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Versioned canonical result of the owned `read` replacement while
+ * `features.structuredToolOutputs` is on: the declared `outputSchema` and the matching
+ * `structuredContent` a Code Mode script receives, while the direct model-facing text and
+ * `details` stay exactly as shipped. One flat strict root (never a union). An operation's
+ * `text` is the exact bytes that operation produced (for a plain read, the host's own
+ * structured text, before any annotation/elision); `startLine`/`endLine` appear only when a
+ * producer located them (a selector/symbol range, the requested offset+delivered line count,
+ * or the host's truncation accounting) — never a fabricated range. An `outline` operation
+ * carries `symbols` and no body `text` claim beyond its listing. Errors of a single read
+ * keep the shipped throwing refusal (no structured object is fabricated for them); per-item
+ * `reads[]` failures are operations with `status:"error"`.
+ */
+export const READ_STRUCTURED_RESULT_SCHEMA_VERSION = "read-structured.v1" as const;
+
+export const READ_STRUCTURED_OPERATION_KINDS = ["file", "range", "outline", "symbol", "section", "key"] as const;
+export const ReadStructuredOperationKindSchema = Type.Enum(READ_STRUCTURED_OPERATION_KINDS);
+export type ReadStructuredOperationKind = Static<typeof ReadStructuredOperationKindSchema>;
+
+export const ReadStructuredOutlineSymbolSchema = Type.Object(
+  {
+    kind: nonEmpty,
+    name: nonEmpty,
+    signature: Type.String(),
+    startLine: Type.Integer({ minimum: 1 }),
+    endLine: Type.Integer({ minimum: 1 }),
+  },
+  strict,
+);
+export type ReadStructuredOutlineSymbol = Static<typeof ReadStructuredOutlineSymbolSchema>;
+
+export const ReadStructuredOperationSchema = Type.Object(
+  {
+    index: Type.Integer({ minimum: 1 }),
+    kind: ReadStructuredOperationKindSchema,
+    selector: Type.Optional(Type.Enum(["symbol", "section", "key"])),
+    value: Type.Optional(Type.String()),
+    status: Type.Enum(["read", "not-read", "error"]),
+    text: Type.Optional(Type.String()),
+    startLine: Type.Optional(Type.Integer({ minimum: 1 })),
+    endLine: Type.Optional(Type.Integer({ minimum: 1 })),
+    symbols: Type.Optional(Type.Array(ReadStructuredOutlineSymbolSchema)),
+    error: Type.Optional(nonEmpty),
+    truncated: Type.Optional(Type.Boolean()),
+  },
+  strict,
+);
+export type ReadStructuredOperation = Static<typeof ReadStructuredOperationSchema>;
+
+export const ReadStructuredResultSchema = Type.Object(
+  {
+    schemaVersion: Type.Literal(READ_STRUCTURED_RESULT_SCHEMA_VERSION),
+    path: nonEmpty,
+    operations: Type.Array(ReadStructuredOperationSchema),
+    omitted: Type.Integer({ minimum: 0 }),
+  },
+  strict,
+);
+export type ReadStructuredResult = Static<typeof ReadStructuredResultSchema>;
+
+/**
+ * Versioned canonical result of the owned `edit` replacement while
+ * `features.structuredToolOutputs` is on: the declared `outputSchema` and matching
+ * `structuredContent`, with the direct compact text and `details` unchanged. `source`
+ * names who applied the change (`owned` engine or host-`delegated` pure-text path);
+ * `changed:false` is emitted only for a delegated host result that itself reports
+ * `isError`, never as a success claim. Per-edit `occurrences` appear only where the applier
+ * counted them (owned text items); a delegated item carries no fabricated count. Refusals
+ * keep the shipped throwing errors with nothing changed — no structured object claims
+ * success for them.
+ */
+export const EDIT_STRUCTURED_RESULT_SCHEMA_VERSION = "edit-structured.v1" as const;
+
+export const EditStructuredOperationSchema = Type.Object(
+  {
+    index: Type.Integer({ minimum: 1 }),
+    kind: Type.Enum(["text", "lines", "symbol"]),
+    status: Type.Literal("applied"),
+    occurrences: Type.Optional(Type.Integer({ minimum: 0 })),
+    range: Type.Optional(SearchOperationBlockRangeSchema),
+    replacedLines: Type.Optional(Type.Integer({ minimum: 0 })),
+    symbol: Type.Optional(nonEmpty),
+    part: Type.Optional(Type.Enum(["definition", "before", "after"])),
+    relativePath: Type.Optional(nonEmpty),
+  },
+  strict,
+);
+export type EditStructuredOperation = Static<typeof EditStructuredOperationSchema>;
+
+export const EditStructuredResultSchema = Type.Object(
+  {
+    schemaVersion: Type.Literal(EDIT_STRUCTURED_RESULT_SCHEMA_VERSION),
+    path: nonEmpty,
+    changed: Type.Boolean(),
+    source: Type.Enum(["owned", "delegated"]),
+    edits: Type.Array(EditStructuredOperationSchema),
+    diff: Type.Optional(Type.String()),
+    patch: Type.Optional(Type.String()),
+    firstChangedLine: Type.Optional(Type.Integer({ minimum: 1 })),
+  },
+  strict,
+);
+export type EditStructuredResult = Static<typeof EditStructuredResultSchema>;
+
+/* -------------------------------------------------------------------------- */
 /* explore: content selector, published only while knowledge retrieval is on  */
 /* -------------------------------------------------------------------------- */
 

@@ -24,13 +24,15 @@ const OWN_EXTENSION = `${PACKAGE_ROOT}extensions/index.ts`;
 const SIBLING_EXTENSION = join(PACKAGE_ROOT, "..", "other-package", "extensions", "index.ts");
 const OTHER_EXTENSION = "/tmp/quiet-tools/extensions/quiet-tools.ts";
 
-const AUGMENTED: Config["integration"] = { mode: "augmented", replaceTools: [] };
-const ADDITIVE: Config["integration"] = { mode: "additive", replaceTools: [] };
-const REPLACEMENT: Config["integration"] = { mode: "replacement", replaceTools: ["read", "grep"] };
+const AUGMENTED: Config["integration"] = { mode: "augmented", replaceTools: [], hideTools: [] };
+const ADDITIVE: Config["integration"] = { mode: "additive", replaceTools: [], hideTools: [] };
+const REPLACEMENT: Config["integration"] = { mode: "replacement", replaceTools: ["read", "grep"], hideTools: [] };
+const HIDE_GREP_FIND_LS: Config["integration"] = { mode: "replacement", replaceTools: ["read"], hideTools: ["grep", "find", "ls"] };
 
 interface ToolLike {
   name: string;
   path?: string;
+  exposure?: string;
 }
 
 function hostWith(tools: readonly ToolLike[]): unknown {
@@ -40,7 +42,7 @@ function hostWith(tools: readonly ToolLike[]): unknown {
         name: tool.name,
         description: "probe",
         parameters: {},
-        exposure: "direct",
+        exposure: tool.exposure ?? "direct",
         ...(tool.path === undefined
           ? {}
           : { sourceInfo: { path: tool.path, source: "local", scope: "user", origin: "top-level" } }),
@@ -122,7 +124,7 @@ test("replacement is reported only when this package owns a native name in the h
   assert.equal(report.mode, "replacement");
   assert.deepEqual(report.replaced, ["read", "grep"]);
   assert.deepEqual(report.preserved, ["bash", "edit", "write", "find", "ls"]);
-  assert.match(report.reason, /this package owns read, grep/);
+  assert.match(report.reason, /actively replaces read, grep/);
 });
 
 test("replacement is never claimed from configuration alone", () => {
@@ -218,6 +220,42 @@ test("a settled gate reports what registered and what stayed native", () => {
   assert.equal(report.replacement?.status, "allowed");
   assert.deepEqual(report.replacement?.registered, ["read"]);
   assert.equal(report.replacement?.skipped[0]?.name, "write");
+});
+
+test("hidden same-name tools are reported separately from active replacements", () => {
+  const host = hostWith([
+    { name: "read", path: OWN_EXTENSION },
+    { name: "grep", path: OWN_EXTENSION, exposure: "hidden" },
+    { name: "find", path: OWN_EXTENSION, exposure: "hidden" },
+    { name: "ls", path: OWN_EXTENSION, exposure: "hidden" },
+    { name: "bash", path: "builtin:bash" },
+  ]);
+  const report = reportIntegrationMode(host, HIDE_GREP_FIND_LS, {
+    status: "allowed",
+    reason: "no Gentle Shell marker is set",
+    registered: ["read"],
+    hidden: ["grep", "find", "ls"],
+    skipped: [],
+  });
+  assert.equal(report.mode, "replacement");
+  assert.deepEqual(report.replaced, ["read"]);
+  assert.deepEqual(report.hidden, ["grep", "find", "ls"]);
+  assert.deepEqual(report.preserved, ["bash"]);
+  assert.match(report.reason, /hidden: grep, find, ls/);
+});
+
+test("a declined gate leaves requested hidden tools native and names them skipped", () => {
+  const report = reportIntegrationMode(hostWith(nativeHost()), HIDE_GREP_FIND_LS, {
+    status: "declined",
+    reason: "quiet tools expected",
+    registered: [],
+    hidden: [],
+    hiddenSkipped: [{ name: "grep", reason: "quiet tools expected" }],
+    skipped: [],
+  });
+  assert.deepEqual(report.hidden, []);
+  assert.deepEqual(report.hiddenSkipped, [{ name: "grep", reason: "quiet tools expected" }]);
+  assert.ok(report.preserved.includes("grep"));
 });
 
 test("a mode that asks for no replacement reports no gate decision at all", () => {

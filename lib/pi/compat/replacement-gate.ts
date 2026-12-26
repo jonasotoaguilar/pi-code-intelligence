@@ -16,7 +16,7 @@
  * Everything here is pure over an environment mapping: no host call, no process, no file.
  */
 
-import type { Config } from "../../../contracts/config.ts";
+import { HIDEABLE_TOOL_NAMES, type Config, type HideableToolName } from "../../../contracts/config.ts";
 import type { ReplacementGateReport } from "./mode.ts";
 import { APP_MARKER_ENV, CHILD_INJECTION_ENV, HOME_MARKER_ENV } from "./session.ts";
 
@@ -187,6 +187,15 @@ export function replacementGateDiagnostic(
  */
 export const IMPLEMENTED_REPLACEMENTS = ["read", "grep", "edit", "bash"] as const;
 
+/**
+ * Names the T7 catalog consolidation can hide: same-name definitions delegating to the host
+ * factories, registered with `exposure: "hidden"` under this same gate. `grep` hiding reuses
+ * the grep replacement definition parameterized on exposure; find/ls have minimal delegating
+ * definitions. A name also in `replaceTools` stays an active replacement (config rejects the
+ * overlap; the plan refuses it again so an in-memory integration can never do both).
+ */
+export const HIDEABLE_REPLACEMENTS = HIDEABLE_TOOL_NAMES;
+
 function notReplacedReason(name: string): string {
   return `${name} is not replaced by this package; only read, grep, edit and bash are implemented, so it stays the host's own tool`;
 }
@@ -201,6 +210,12 @@ export interface ReplacementRegistrationPlan {
   readonly registered: readonly string[];
   /** Requested names left to the host, each with the reason it was skipped. */
   readonly skipped: readonly { readonly name: string; readonly reason: string }[];
+  /** Names `hideTools` asked to hide, deduplicated in config order. */
+  readonly hiddenRequested: readonly string[];
+  /** Same-name tools registered with `exposure: "hidden"` now. */
+  readonly hidden: readonly string[];
+  /** Requested hidden names not registered, each with its reason. */
+  readonly hiddenSkipped: readonly { readonly name: string; readonly reason: string }[];
 }
 
 /**
@@ -213,7 +228,7 @@ export function planReplacementRegistration(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): ReplacementRegistrationPlan {
   if (integration.mode !== "replacement") {
-    return { mode: integration.mode, requested: [], registered: [], skipped: [] };
+    return { mode: integration.mode, requested: [], registered: [], skipped: [], hiddenRequested: [], hidden: [], hiddenSkipped: [] };
   }
 
   const requested = [...integration.replaceTools];
@@ -231,7 +246,41 @@ export function planReplacementRegistration(
     }
   }
 
-  return { mode: integration.mode, requested, gate, registered: Object.freeze(registered), skipped };
+  // T7 hidden registrations: same gate, same moment. Dedupe here too (config validation
+  // rejects duplicates in a layer; an in-memory integration must not register twice).
+  const hiddenRequested: string[] = [];
+  const hidden: string[] = [];
+  const hiddenSkipped: Array<{ readonly name: string; readonly reason: string }> = [];
+  for (const raw of integration.hideTools ?? []) {
+    const name = raw as string;
+    if (!(HIDEABLE_TOOL_NAMES as readonly string[]).includes(name)) {
+      hiddenSkipped.push({ name, reason: `${name} cannot be hidden; only grep, find and ls are hideable` });
+      continue;
+    }
+    if (hiddenRequested.includes(name)) continue;
+    hiddenRequested.push(name);
+    if ((requested as readonly string[]).includes(name)) {
+      hiddenSkipped.push({
+        name,
+        reason: `${name} is also in replaceTools, so it stays actively replaced and declared; remove it from hideTools or replaceTools`,
+      });
+    } else if (gate.status === "declined") {
+      hiddenSkipped.push({ name, reason: gate.reason });
+    } else {
+      hidden.push(name as HideableToolName);
+    }
+  }
+
+  return {
+    mode: integration.mode,
+    requested,
+    gate,
+    registered: Object.freeze(registered),
+    skipped,
+    hiddenRequested: Object.freeze(hiddenRequested),
+    hidden: Object.freeze(hidden),
+    hiddenSkipped,
+  };
 }
 
 /** The plan as the compatibility adapter reports it; `undefined` when no replacement was asked for. */
@@ -246,5 +295,7 @@ export function replacementGateReport(
     reason: plan.gate.reason,
     registered: plan.registered,
     skipped: plan.skipped,
+    hidden: plan.hidden,
+    hiddenSkipped: plan.hiddenSkipped,
   };
 }

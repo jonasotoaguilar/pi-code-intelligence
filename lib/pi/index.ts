@@ -8,6 +8,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG, type Config, type ConfigDiagnostic, type ConfigLayerName } from "../../contracts/config.ts";
 import type { CommandRunner, StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import type { RequestContext } from "../../contracts/workspace.ts";
+import { EditStructuredResultSchema, ReadStructuredResultSchema } from "../../contracts/tools.ts";
 import { createCodeIntelligenceProvider } from "../providers/code-intelligence.ts";
 import { createCieIndexManager, type CieIndexManager } from "../code-intelligence/indexer.ts";
 import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
@@ -125,6 +126,8 @@ import { registerSearchTool } from "./tools/search.ts";
 import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
 import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
 import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
+import { FIND_HIDDEN_TOOL_NAME, createHiddenFindTool } from "./tools/find.ts";
+import { LS_HIDDEN_TOOL_NAME, createHiddenLsTool } from "./tools/ls.ts";
 import { READ_REPLACEMENT_TOOL_NAME, createReadReplacementTool } from "./tools/read.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
@@ -324,6 +327,21 @@ interface SessionContextLike {
   isProjectTrusted?: () => boolean;
 }
 
+/**
+ * Re-applies the live gate-on `outputSchema` after the description-loadout spread, which
+ * would otherwise freeze the factory's accessor at registration (the idle default). Gate
+ * off, the property is the shipped host value the spread captured.
+ */
+function withLiveStructuredOutputSchema<T extends object>(tool: T, gateOn: () => boolean, gateSchema: unknown): T {
+  const shipped = (tool as unknown as Record<string, unknown>)["outputSchema"];
+  Object.defineProperty(tool, "outputSchema", {
+    enumerable: true,
+    configurable: true,
+    get: () => (gateOn() ? gateSchema : shipped),
+  });
+  return tool;
+}
+
 function gateFlags(config: Config): Record<string, boolean> {
   const flags: Record<string, boolean> = {};
   for (const name of REPORTED_FEATURES) {
@@ -498,7 +516,7 @@ function replacementPlanAtLoad(agentDir: () => string): ReplacementRegistrationP
     return planReplacementRegistration(loaded.config.integration, process.env);
   } catch {
     // A configuration that cannot be read proves no mode, so nothing is registered.
-    return { mode: "augmented", requested: [], registered: [], skipped: [] };
+    return { mode: "augmented", requested: [], registered: [], skipped: [], hiddenRequested: [], hidden: [], hiddenSkipped: [] };
   }
 }
 
@@ -910,7 +928,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
    */
   const replacement = replacementPlanAtLoad(agentDir);
   if (replacement.gate?.status === "declined") {
-    process.stderr.write(`${replacementGateDiagnostic(replacement.gate, replacement.requested)}\n`);
+    process.stderr.write(
+      `${replacementGateDiagnostic(replacement.gate, [...replacement.requested, ...replacement.hiddenRequested])}\n`,
+    );
   }
   const gateReport = replacementGateReport(replacement);
 
@@ -1730,13 +1750,15 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // description seam has to ride on it, and a hook can only live on the definition.
     loadoutCarriers.push(READ_REPLACEMENT_TOOL_NAME);
     pi.registerTool(
-      withDescriptionLoadout(
+      withLiveStructuredOutputSchema(
+        withDescriptionLoadout(
         createReadReplacementTool({
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           delivered: deliveredFunctions,
           snapshots: readSnapshots,
           evidence: evidenceRegistry,
           contextReuse: () => box.state.config.features.contextReuse === true,
+          structuredToolOutputs: () => box.state.config.features.structuredToolOutputs === true,
           defaults: () => ({
             role: box.state.config.roles.default,
             modelProfile: box.state.config.modelProfiles.default,
@@ -1748,7 +1770,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           // E02: the annotation arm, read live so a reloaded configuration is obeyed.
           augmentation: () => box.state.config.features.augmentation,
         }),
-        descriptionLoadout,
+          descriptionLoadout,
+        ),
+        () => box.state.config.features.structuredToolOutputs === true,
+        ReadStructuredResultSchema,
       ),
     );
   }
@@ -1770,14 +1795,35 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
       ),
     );
   }
+  // T7 catalog consolidation: same gate, same load moment. Hidden registrations are not
+  // loadout carriers (a hidden tool is never declared, so there is no description to amend)
+  // and never coexist with the active replacement of the same name (the plan refuses both).
+  for (const name of replacement.hidden) {
+    if (name === GREP_REPLACEMENT_TOOL_NAME) {
+      pi.registerTool(
+        createGrepReplacementTool({
+          exposure: "hidden",
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          authorization: () =>
+            authorizationPlan(box.state, pi, { lazyIndex: false }),
+        }),
+      );
+    } else if (name === FIND_HIDDEN_TOOL_NAME) {
+      pi.registerTool(createHiddenFindTool());
+    } else if (name === LS_HIDDEN_TOOL_NAME) {
+      pi.registerTool(createHiddenLsTool());
+    }
+  }
   if (replacement.registered.includes(EDIT_REPLACEMENT_TOOL_NAME)) {
     // Same gate, same moment, and nothing to compose: every file of a batch is applied by the
     // host's own edit execution, so matching, splicing, the diff, the per-file mutation queue and
     // every error string stay the host's. The replacement adds `files` and says it is not atomic.
     loadoutCarriers.push(EDIT_REPLACEMENT_TOOL_NAME);
     pi.registerTool(
-      withDescriptionLoadout(
-        createEditReplacementTool({
+      withLiveStructuredOutputSchema(
+        withDescriptionLoadout(
+          createEditReplacementTool({
+          structuredToolOutputs: () => box.state.config.features.structuredToolOutputs === true,
           autoTest: async (request) => (await autoTestController.runMutation(request)).summary,
           snapshots: readSnapshots,
           // The `symbol` form takes the same authorization `read` takes, without explore's own
@@ -1785,8 +1831,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           authorization: () =>
             authorizationPlan(box.state, pi, { lazyIndex: false }),
-        }),
-        descriptionLoadout,
+          }),
+          descriptionLoadout,
+        ),
+        () => box.state.config.features.structuredToolOutputs === true,
+        EditStructuredResultSchema,
       ),
     );
   }
@@ -2033,11 +2082,14 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           resolveWorkspaceFresh: resolveWorkspaceFresh,
           delivered: deliveredFunctions,
+          evidence: evidenceRegistry,
+          contextReuse: () => box.state.config.features.contextReuse === true,
           isNestedCall: (id) => nestedToolCallIds.has(id),
           authorization: () => searchPlan(box.state, pi, options.onContextEngineCall),
           telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           plannerBudgets: box.state.config.features.plannerBudgets === true,
+          searchOperations: box.state.config.features.searchOperations === true,
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
       }
@@ -2132,6 +2184,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   pi.on("session_shutdown", () =>
     serialized(async () => {
       resetResponseProbe();
+      deliveredFunctions.clearAll();
       readSnapshots.clearAll();
       evidenceRegistry.clearAll();
       // ADR-0021: shutdown drops the session-scoped verification store contents.
@@ -2150,6 +2203,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // build); possible-mutation successful bash results note their resolved target workspace below.
   registerMutationResultHook(pi, mutations, {
     snapshots: readSnapshots,
+    evidence: evidenceRegistry,
+    delivered: deliveredFunctions,
+    contextReuse: () => box.state.config.features.contextReuse === true,
+    isNestedCall: (id) => nestedToolCallIds.has(id),
     onMutation: (facts, cwd) => {
       noteCiePathChanged(box.state.cieIndexManager, cwd ?? box.state.cwd, facts.path);
     },

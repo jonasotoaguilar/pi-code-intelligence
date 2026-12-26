@@ -58,6 +58,17 @@ export interface EvidenceRecordInput {
   readonly revision?: string;
   /** The bounded ADR-0010 claim; absent/false means reuse is not licensed. */
   readonly observedInTranscript?: boolean;
+  /**
+   * T8: stable, opaque, server-minted evidence identity (session+branch scoped via the
+   * entry's own scope fields; dies with the registry). Distinct from the content hash
+   * (integrity) and from the path: identical bytes in two files are distinct records with
+   * distinct ids, and changed bytes at the same range mint a new id. Absent, the registry
+   * mints one deterministically from its own counter + content hash. A caller-supplied id
+   * that collides with a live different record is rejected (never silently aliased).
+   */
+  readonly evidenceId?: string;
+  /** Provenance only: the tool call that delivered/minted this evidence (visibility keys it). */
+  readonly toolCallId?: string;
 }
 
 /** A recorded range, as returned by a query (a copy; mutating it changes nothing). */
@@ -86,7 +97,28 @@ export interface EvidenceMetrics {
 }
 
 export interface EvidenceRegistry {
-  record(input: EvidenceRecordInput): void;
+  /** Records an entry; returns the accepted evidenceId (minted when absent), or `undefined` when rejected. */
+  record(input: EvidenceRecordInput): string | undefined;
+  /** The live record carrying this evidenceId, or `undefined` (evicted/cleared/rejected/superseded). */
+  byEvidenceId(evidenceId: string): EvidenceRecord | undefined;
+  /** Scope-matching records whose recorded range wholly contains `[startLine, endLine]`. */
+  findContaining(input: {
+    readonly workspace: string;
+    readonly path: string;
+    readonly sessionId?: string;
+    readonly branchId?: string;
+    readonly worktree?: string;
+    readonly revision?: string;
+    readonly startLine: number;
+    readonly endLine: number;
+  }): readonly EvidenceRecord[];
+  /** Drops every record for one workspace+path (optionally session/branch scoped); returns the count dropped. */
+  invalidatePath(input: {
+    readonly workspace: string;
+    readonly path: string;
+    readonly sessionId?: string;
+    readonly branchId?: string;
+  }): number;
   /** Complete, hash-current, transcript-observed, scope-matching reusable entries. */
   query(query: EvidenceQuery): readonly EvidenceRecord[];
   /**
@@ -177,6 +209,25 @@ function normalizePath(path: string): string {
   return normalized;
 }
 
+/** True when `record`'s recorded range wholly contains `[startLine, endLine]` (never cropped to manufacture a hit). */
+export function evidenceRangeContains(
+  record: { readonly startLine: number; readonly endLine: number },
+  startLine: number,
+  endLine: number,
+): boolean {
+  return record.startLine <= startLine && record.endLine >= endLine;
+}
+
+/** The exact intersection of two ranges, or `undefined` when they do not overlap. */
+export function evidenceRangeIntersection(
+  a: { readonly startLine: number; readonly endLine: number },
+  b: { readonly startLine: number; readonly endLine: number },
+): { readonly startLine: number; readonly endLine: number } | undefined {
+  const startLine = Math.max(a.startLine, b.startLine);
+  const endLine = Math.min(a.endLine, b.endLine);
+  return startLine <= endLine ? { startLine, endLine } : undefined;
+}
+
 function keyOf(entry: EvidenceRecordInput): string {
   return [
     resolvePath(entry.workspace),
@@ -192,6 +243,8 @@ function keyOf(entry: EvidenceRecordInput): string {
 
 export function createEvidenceRegistry(): EvidenceRegistry {
   const byKey = new Map<string, EvidenceRecord>();
+  const byId = new Map<string, string>();
+  let mintCounter = 0;
   let recorded = 0;
   let hits = 0;
   let misses = 0;
@@ -205,6 +258,12 @@ export function createEvidenceRegistry(): EvidenceRegistry {
     (query.worktree === undefined || entry.worktree === query.worktree) &&
     (query.revision === undefined || entry.revision === query.revision);
 
+  const dropKey = (key: string): void => {
+    const existing = byKey.get(key);
+    if (existing?.evidenceId !== undefined) byId.delete(existing.evidenceId);
+    byKey.delete(key);
+  };
+
   return {
     record(input) {
       if (
@@ -212,18 +271,69 @@ export function createEvidenceRegistry(): EvidenceRegistry {
         input.contentHash.length === 0 ||
         input.sourceTool.length === 0
       ) {
-        return;
+        return undefined;
       }
       const key = keyOf(input);
+      const existing = byKey.get(key);
+      // A caller-supplied id colliding with a different live record is rejected.
+      if (input.evidenceId !== undefined) {
+        const holderKey = byId.get(input.evidenceId);
+        if (holderKey !== undefined && holderKey !== key) {
+          rejected += 1;
+          return undefined;
+        }
+      }
+      let evidenceId: string;
+      if (input.evidenceId !== undefined && input.evidenceId.length > 0) {
+        evidenceId = input.evidenceId;
+      } else if (existing !== undefined && existing.contentHash === input.contentHash && existing.evidenceId !== undefined) {
+        evidenceId = existing.evidenceId; // stable: same range+bytes keep their id
+      } else {
+        mintCounter += 1;
+        evidenceId = `${String(mintCounter)}-${input.contentHash.slice(0, 8)}`;
+      }
+      if (existing !== undefined) dropKey(key);
       // Re-insert so a refreshed entry is newest for FIFO eviction.
-      byKey.delete(key);
-      byKey.set(key, { ...input, path: normalizePath(input.path) });
+      byKey.set(key, { ...input, path: normalizePath(input.path), evidenceId });
+      byId.set(evidenceId, key);
       recorded += 1;
       while (byKey.size > EVIDENCE_MAX_ENTRIES) {
         const oldest = byKey.keys().next().value;
         if (oldest === undefined) break;
-        byKey.delete(oldest);
+        dropKey(oldest);
       }
+      return evidenceId;
+    },
+
+    byEvidenceId(evidenceId) {
+      const key = byId.get(evidenceId);
+      if (key === undefined) return undefined;
+      const entry = byKey.get(key);
+      return entry === undefined ? undefined : { ...entry };
+    },
+
+    findContaining(input) {
+      const found: EvidenceRecord[] = [];
+      for (const entry of byKey.values()) {
+        if (!scopeMatches(entry, { ...input, currentHash: "" })) continue;
+        if (!evidenceRangeContains(entry, input.startLine, input.endLine)) continue;
+        found.push({ ...entry });
+      }
+      found.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+      return found;
+    },
+
+    invalidatePath(input) {
+      let dropped = 0;
+      for (const [key, entry] of [...byKey.entries()]) {
+        if (resolvePath(entry.workspace) !== resolvePath(input.workspace)) continue;
+        if (normalizePath(entry.path) !== normalizePath(input.path)) continue;
+        if (input.sessionId !== undefined && entry.sessionId !== input.sessionId) continue;
+        if (input.branchId !== undefined && entry.branchId !== input.branchId) continue;
+        dropKey(key);
+        dropped += 1;
+      }
+      return dropped;
     },
 
     query(query) {
@@ -267,6 +377,7 @@ export function createEvidenceRegistry(): EvidenceRegistry {
     clear(scope) {
       if (scope === undefined) {
         byKey.clear();
+        byId.clear();
         return;
       }
       for (const [key, entry] of [...byKey.entries()]) {
@@ -279,12 +390,14 @@ export function createEvidenceRegistry(): EvidenceRegistry {
         if (scope.branchId !== undefined && entry.branchId !== scope.branchId) {
           continue;
         }
-        byKey.delete(key);
+        dropKey(key);
       }
     },
 
     clearAll() {
       byKey.clear();
+      byId.clear();
+      mintCounter = 0;
     },
 
     size() {

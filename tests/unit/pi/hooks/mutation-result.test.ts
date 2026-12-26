@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 
+import { createDeliveredFunctions, splitDeliveredLines } from "../../../../lib/context/delivered-functions.ts";
+import { createEvidenceRegistry } from "../../../../lib/context/evidence/registry.ts";
 import { createReadSnapshots } from "../../../../lib/context/read-snapshots.ts";
 import { createCieIndexManager } from "../../../../lib/code-intelligence/indexer.ts";
 import { isProvablyReadOnlyBashCommand, registerBashResultHook } from "../../../../lib/pi/hooks/bash-result.ts";
@@ -624,6 +626,134 @@ describe("CIE bash invalidation (verifier A/B): explicit workdir target and read
         await manager.whenIdle(roots.targetRoot);
       }
     } finally { await manager.close().catch(() => undefined); roots.cleanup(); }
+  });
+});
+
+describe("T8 evidence invalidation + verified mutation evidence (mutation hook)", () => {
+  function t8Root(): { root: string; cleanup(): void } {
+    const root = mkdtempSync(join(tmpdir(), "pi-t8-mutation-"));
+    mkdirSync(join(root, "src"), { recursive: true });
+    return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  }
+  function t8Ctx(root: string): Record<string, unknown> {
+    return { cwd: root, sessionManager: { getSessionId: () => "s-t8", getLeafId: () => "leaf-t8" } };
+  }
+  function t8Setup(root: string) {
+    const evidence = createEvidenceRegistry();
+    const delivered = createDeliveredFunctions();
+    const snapshots = createReadSnapshots();
+    const host = createFakeHost();
+    registerMutationResultHook(host.pi as never, createMutationTracker(), {
+      evidence,
+      delivered,
+      snapshots,
+      contextReuse: () => true,
+    });
+    return { evidence, delivered, snapshots, host, root };
+  }
+  test("a proven edit invalidates evidence/delivered/snapshot for that file; a denial does not", async () => {
+    const { root, cleanup } = t8Root();
+    try {
+      writeFileSync(join(root, "src/a.ts"), "export const v = 1;\n", "utf8");
+      const s = t8Setup(root);
+      const { fingerprintDeliveredLines } = await import("../../../../lib/context/delivered-functions.ts");
+      s.evidence.record({ workspace: root, path: "src/a.ts", startLine: 1, endLine: 1, contentHash: fingerprintDeliveredLines(["export const v = 1;"]), sourceTool: "read", complete: true, freshnessClass: "verified-range", sessionId: "s-t8", branchId: "leaf-t8", observedInTranscript: true });
+      s.delivered.record(root, "src/a.ts", { startLine: 1, endLine: 1, fingerprint: fingerprintDeliveredLines(["export const v = 1;"]) });
+      s.snapshots.record("src/a.ts", Buffer.from("export const v = 1;\n"), root);
+      // denial / no-op: nothing invalidated
+      await emit(s.host, "tool_result", eventFor("edit", { path: "src/a.ts", isError: true, contentText: "denied" }), t8Ctx(root));
+      assert.equal(s.evidence.size(), 1, "denial invalidates nothing");
+      assert.equal(s.delivered.lookup(root, "src/a.ts").length, 1);
+      // proven edit (input shape of the native edit; final bytes on disk already changed)
+      const event = eventFor("edit", { path: "src/a.ts" });
+      event["input"] = { path: "src/a.ts", edits: [{ oldText: "export const v = 1;", newText: "export const v = 2;" }] };
+      await emit(s.host, "tool_result", event, t8Ctx(root));
+      assert.equal(s.evidence.byEvidenceId(s.evidence.candidates({ workspace: root, path: "src/a.ts", sessionId: "s-t8", branchId: "leaf-t8" })[0]?.evidenceId ?? "missing"), undefined, "pre-edit evidence id invalidated (replaced only by a verified mint, checked separately)");
+      assert.equal(s.delivered.lookup(root, "src/a.ts").length, 0, "delivered block cleared");
+      assert.equal(s.snapshots.lookup("src/a.ts", root), undefined, "snapshot forgotten on proven edit");
+    } finally { cleanup(); }
+  });
+
+  test("verified whole-file Write mints evidence only when final bytes equal the model-visible args", async () => {
+    const { root, cleanup } = t8Root();
+    try {
+      const content = "export const w = 42;\n";
+      writeFileSync(join(root, "src/w.ts"), content, "utf8");
+      const s = t8Setup(root);
+      const event = eventFor("write", { path: "src/w.ts" });
+      event["input"] = { path: "src/w.ts", content };
+      await emit(s.host, "tool_result", event, t8Ctx(root));
+      const entries = s.evidence.candidates({ workspace: root, path: "src/w.ts", sessionId: "s-t8", branchId: "leaf-t8" });
+      assert.equal(entries.length, 1, "verified write mints one evidence record");
+      assert.equal(entries[0]?.sourceTool, "write");
+      assert.equal(entries[0]?.startLine, 1);
+      assert.equal(entries[0]?.endLine, 1);
+      assert.equal(typeof entries[0]?.evidenceId, "string");
+      // mismatch: args say other bytes than disk -> mint nothing (and prior record invalidated)
+      const bad = eventFor("write", { path: "src/w.ts", toolCallId: "write-bad" });
+      bad["input"] = { path: "src/w.ts", content: "export const w = 99;\n" };
+      await emit(s.host, "tool_result", bad, t8Ctx(root));
+      assert.equal(s.evidence.candidates({ workspace: root, path: "src/w.ts", sessionId: "s-t8", branchId: "leaf-t8" }).length, 0, "mismatched final bytes mint nothing");
+    } finally { cleanup(); }
+  });
+
+  test("verified single-range Edit mints its range; ambiguous/failed/partial mint nothing", async () => {
+    const { root, cleanup } = t8Root();
+    try {
+      // final bytes on disk already carry the replacement (the hook proves args vs disk)
+      writeFileSync(join(root, "src/e.ts"), "const a = 1;\nconst b = 3;\n", "utf8");
+      const s = t8Setup(root);
+      const ok = eventFor("edit", { path: "src/e.ts" });
+      ok["input"] = { path: "src/e.ts", edits: [{ oldText: "const b = 2;", newText: "const b = 3;" }] };
+      await emit(s.host, "tool_result", ok, t8Ctx(root));
+      const entries = s.evidence.candidates({ workspace: root, path: "src/e.ts", sessionId: "s-t8", branchId: "leaf-t8" });
+      assert.equal(entries.length, 1, "single-range verified edit mints");
+      assert.equal(entries[0]?.startLine, 2);
+      assert.equal(entries[0]?.endLine, 2);
+      // ambiguous newText occurs twice on disk -> no mint
+      writeFileSync(join(root, "src/e.ts"), "const b = 3;\nconst b = 3;\n", "utf8");
+      const amb = eventFor("edit", { path: "src/e.ts", toolCallId: "edit-amb" });
+      amb["input"] = { path: "src/e.ts", edits: [{ oldText: "const b = 2;", newText: "const b = 3;" }] };
+      await emit(s.host, "tool_result", amb, t8Ctx(root));
+      assert.equal(s.evidence.candidates({ workspace: root, path: "src/e.ts", sessionId: "s-t8", branchId: "leaf-t8" }).length, 0, "ambiguous occurrence mints nothing");
+      // multi-edit batch -> no mint (conservative single-range subset)
+      const multi = eventFor("edit", { path: "src/e.ts", toolCallId: "edit-multi" });
+      multi["input"] = { path: "src/e.ts", edits: [{ oldText: "x", newText: "const b = 3;" }, { oldText: "y", newText: "const b = 3;" }] };
+      await emit(s.host, "tool_result", multi, t8Ctx(root));
+      assert.equal(s.evidence.candidates({ workspace: root, path: "src/e.ts", sessionId: "s-t8", branchId: "leaf-t8" }).length, 0);
+      // partial rewrite: edited file invalidated, nothing minted
+      const rw = {
+        type: "tool_result", toolName: "rewrite", toolCallId: "rw-t8",
+        input: { planRef: "p" }, content: [{ type: "text", text: "partial" }], isError: true,
+        details: { outcome: "error", files: [{ path: "src/e.ts", status: "edited" }, { path: "src/e.ts", status: "failed" }], edited: 1, failed: 1 },
+      };
+      await emit(s.host, "tool_result", rw, t8Ctx(root));
+      assert.equal(s.evidence.candidates({ workspace: root, path: "src/e.ts", sessionId: "s-t8", branchId: "leaf-t8" }).length, 0, "rewrite never mints in this slice");
+      void splitDeliveredLines;
+    } finally { cleanup(); }
+  });
+
+  test("nested mutation args mint nothing; gate-off mints nothing but still invalidates", async () => {
+    const { root, cleanup } = t8Root();
+    try {
+      writeFileSync(join(root, "src/n.ts"), "export const n = 1;\n", "utf8");
+      // nested
+      const evidence1 = createEvidenceRegistry();
+      const host1 = createFakeHost();
+      registerMutationResultHook(host1.pi as never, createMutationTracker(), { evidence: evidence1, contextReuse: () => true, isNestedCall: () => true });
+      const nestedEvent = eventFor("write", { path: "src/n.ts" });
+      nestedEvent["input"] = { path: "src/n.ts", content: "export const n = 1;\n" };
+      await emit(host1, "tool_result", nestedEvent, t8Ctx(root));
+      assert.equal(evidence1.size(), 0, "nested/codemode args are not model-visible");
+      // gate off
+      const evidence2 = createEvidenceRegistry();
+      const host2 = createFakeHost();
+      registerMutationResultHook(host2.pi as never, createMutationTracker(), { evidence: evidence2, contextReuse: () => false });
+      const offEvent = eventFor("write", { path: "src/n.ts", toolCallId: "w-off" });
+      offEvent["input"] = { path: "src/n.ts", content: "export const n = 1;\n" };
+      await emit(host2, "tool_result", offEvent, t8Ctx(root));
+      assert.equal(evidence2.size(), 0, "gate off mints nothing");
+    } finally { cleanup(); }
   });
 });
 

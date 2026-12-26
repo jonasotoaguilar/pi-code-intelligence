@@ -23,6 +23,8 @@ export interface DeliveredBlock {
   readonly endLine: number;
   readonly symbol?: string;
   readonly fingerprint: string;
+  /** T8: the shared evidence id when this block was also mirrored into the evidence registry. */
+  readonly evidenceId?: string;
 }
 
 /** The session registry `search` writes and `read` consults; one instance per session. */
