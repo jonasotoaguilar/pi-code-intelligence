@@ -71,6 +71,7 @@ interface Registered {
   label: string;
   description: string;
   promptSnippet?: string;
+  exposure?: string;
   promptGuidelines?: readonly string[];
   parameters: { required?: readonly string[]; properties?: Record<string, unknown> };
   execute: (
@@ -241,6 +242,22 @@ describe("grep replacement: registration and surface", () => {
       );
     }
     assert.equal(tool?.description, native.description, "the description is the host's own, byte for byte");
+    assert.equal(tool?.exposure, undefined, "the active replacement stays direct by default");
+  });
+
+  test("the hidden form carries exposure hidden and still delegates the host's matches", async () => {
+    const doubles = idleDoubles();
+    const tool = harness({ doubles, deps: { exposure: "hidden" } });
+    assert.equal(tool.name, "grep");
+    assert.equal(tool.exposure, "hidden");
+    const native = await nativeGrep(fixture.root);
+    const expected = await native.execute("call-hidden", SCOPED, undefined, undefined, toolContext());
+    const actual = await tool.execute("call-hidden", SCOPED, undefined, undefined, toolContext());
+    assert.deepEqual(
+      [(actual["content"] as Array<{ text?: string }>).map((b) => b.text ?? "").join(""), actual["details"]],
+      [(expected["content"] as Array<{ text?: string }>).map((b) => b.text ?? "").join(""), expected["details"]],
+      "the hidden definition returns the host's own bytes and details (no enrichment block)",
+    );
   });
 });
 

@@ -970,6 +970,9 @@ export const CONTEXT_GATE_MATRIX_ARMS: readonly ArmDefinition[] = [
 
 /** How an arm deviates from shipped defaults, for the run manifest. */
 export function armDeviationNote(arm: ArmDefinition): string {
+  if (arm.id === PRODUCT_SEARCH_HIDDEN.id) {
+    return "HEAD shipped defaults (stock S) plus integration.hideTools [grep, find, ls] on through the global integration layer; hideTools [] (SH absent) is the byte-identical native control";
+  }
   if (arm.contextGates !== undefined) {
     const activity = arm.contextGates.includes("repositoryActivity");
     return `HEAD shipped defaults plus ${arm.contextGates.join("/")} on${activity ? " with activity_search/activity_get selected" : ""}; rewrite selected; memoryContext/handoffContext off (no host client/bundle seam in runner)`;
@@ -1091,6 +1094,30 @@ const PRODUCT_SEARCH_OPERATIONS: ArmDefinition = contextGateArm({
 
 export const SEARCH_OPERATIONS_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_OPERATIONS];
 
+/**
+ * Bench-only T7 catalog-consolidation arm: stock S surface plus only
+ * `integration.hideTools: ["grep", "find", "ls"]` (same-name hidden registrations under the
+ * ADR-0012 gate, settled by the cell env). Separate list, selectable only; gated default-off,
+ * no default plan changes, and any cell not selecting SH keeps the native catalog byte-identical.
+ */
+const PRODUCT_SEARCH_HIDDEN: ArmDefinition = {
+  id: "SH",
+  label: "product-search-hidden-catalog",
+  summary: "S plus integration.hideTools [grep, find, ls] on (hidden same-name registrations; native control is SH absent / hideTools []).",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: {
+    mode: "replacement",
+    replaceTools: ["read", "edit", "bash"],
+    hideTools: ["grep", "find", "ls"],
+  },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+export const HIDE_TOOLS_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_HIDDEN];
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -1125,6 +1152,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...CODE_MODE_ARMS,
     ...CODEMODE_GUIDANCE_ARMS,
     ...SEARCH_OPERATIONS_ARMS,
+    ...HIDE_TOOLS_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     ...K_ARMS,
@@ -1147,6 +1175,13 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   if (arm.id === PRODUCT_SEARCH_CIE_STRICT.id) return { providers: { structural: "cie" } };
   if (arm.contextGates !== undefined) {
     return { features: gateLayerFeatures(arm.contextGates) };
+  }
+  // SH opts into the T7 hidden catalog through the global bench layer; only the integration
+  // fragment is written, so every other arm's layer stays byte-identical.
+  if (arm.id === PRODUCT_SEARCH_HIDDEN.id) {
+    return {
+      integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"], hideTools: ["grep", "find", "ls"] },
+    };
   }
   // CF opts into the full post-CE gate set through the global bench layer; only these eleven
   // keys are written, so search/integration keep their shipped S defaults exactly.

@@ -277,6 +277,7 @@ function promptEvent(): Record<string, unknown> {
 
 interface RegisteredTool {
   name: string;
+  exposure?: string;
   execute: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => Promise<Record<string, unknown>>;
 }
 
@@ -469,6 +470,51 @@ describe("extension wiring", () => {
     assert.equal((applied["structuredContent"] as { outcome: string }).outcome, "denied");
     assert.equal(applied["isError"], true);
     assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "OLD\n");
+  });
+
+  test("hideTools registers hidden same-name grep/find/ls under the gate, and nothing when it declines", async () => {
+    async function registerWith(env: Record<string, string | undefined>): Promise<Array<RegisteredTool>> {
+      const root = await mkdtemp(join(tmpdir(), "pi-ci-hide-tools-"));
+      roots.push(root);
+      const agentDir = join(root, "agent");
+      const cwd = join(root, "project");
+      await mkdir(join(agentDir, "code-intelligence"), { recursive: true });
+      await mkdir(cwd, { recursive: true });
+      await writeFile(
+        join(agentDir, "code-intelligence", "config.json"),
+        JSON.stringify({
+          integration: { mode: "replacement", replaceTools: ["read"], hideTools: ["grep", "find", "ls"] },
+          features: { search: false, rewrite: false },
+        }),
+        "utf8",
+      );
+      const host = createFakeHost();
+      const previous = new Map<string, string | undefined>();
+      for (const name of ["PI_PROGRAM_STATUS_APP", "GENTLE_PI_QUIET_TOOLS"]) {
+        previous.set(name, process.env[name]);
+        if (env[name] === undefined) delete process.env[name];
+        else process.env[name] = env[name];
+      }
+      try {
+        registerCodeIntelligence(host.pi as never, { agentDir: () => agentDir });
+      } finally {
+        for (const [name, value] of previous) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+      return tools(host);
+    }
+    const allowed = await registerWith({ GENTLE_PI_QUIET_TOOLS: "0" });
+    for (const name of ["grep", "find", "ls"]) {
+      const tool = allowed.filter((c) => c.name === name);
+      assert.equal(tool.length, 1, `${name} registered once`);
+      assert.equal(tool[0]?.exposure, "hidden", `${name} is hidden`);
+    }
+    const declined = await registerWith({ PI_PROGRAM_STATUS_APP: "gentle-shell" });
+    for (const name of ["grep", "find", "ls"]) {
+      assert.equal(declined.some((c) => c.name === name), false, `${name} stays native when the gate declines`);
+    }
   });
 
   test("tree navigation and compaction clear context-reuse evidence so a re-read delivers in full", async () => {

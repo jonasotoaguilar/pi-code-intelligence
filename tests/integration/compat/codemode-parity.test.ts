@@ -8,7 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { BASH_DESCRIPTION_LINE } from "../../../contracts/tools.ts";
 import { AUGMENTATION_ANNOTATION_OPEN } from "../../../lib/intelligence/augmentation/index.ts";
 import { BASH_PURPOSE_CLAUSE } from "../../../lib/pi/tools/bash.ts";
-import { resultOf, runHost, type HostRun } from "./host-driver.ts";
+import { inventory, resultOf, runHost, type HostRun } from "./host-driver.ts";
 import type { CompatProbePlan } from "./probe-extension.ts";
 import { findPi, makeScratch, type Scratch } from "./support.ts";
 
@@ -485,6 +485,80 @@ text("OPPATHS>>>" + JSON.stringify(glob?.blocks?.map((b) => b.path) ?? []));
     assert.ok(lines[6]?.startsWith("fulfilled>>>object>>>search-operations.v1>>>error>>>"), `lane-error case: ${lines[6]}`);
     // The script itself processed evidence fields out of the received object.
     assert.match(result, /OPPATHS>>>.*src\/alpha\.ts/, result);
+  });
+
+  // T7 catalog consolidation on the pinned host: hideTools registers same-name
+  // `exposure: "hidden"` definitions for grep/find/ls under the ADR-0012 gate. The pinned
+  // 1.10.0 host excludes hidden tools from the active set (no direct declarations) and from
+  // the Code Mode callable catalog (`ctx.tools`), so every script-visible surface must omit
+  // them while bash keeps executing the host's own bytes.
+  test("hideTools removes grep/find/ls from codemode callable and discovery catalogs; gate-off keeps them native (T7)", async (t) => {
+    const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;
+    if (pinned === undefined) {
+      t.skip("the pinned Pi bundle cannot run: hideTools codemode case skipped");
+      return;
+    }
+    const script = `
+const typeofTool = (name) => { try { return typeof tools[name]; } catch { return "throws"; } };
+text("TYPES>>>" + typeofTool("grep") + "," + typeofTool("find") + "," + typeofTool("ls") + "," + typeofTool("bash"));
+const allNames = ALL_TOOLS.map((tool) => tool && tool.name);
+text("ALL>>>" + ["grep", "find", "ls"].map((n) => allNames.includes(n)).join(",") + ">>>" + allNames.includes("bash"));
+for (const name of ["grep", "find", "ls"]) {
+  try { const v = await api(name); text("API" + name.toUpperCase() + ">>>" + typeof v + ">>>" + String(v).slice(0, 60)); }
+  catch (e) { text("API" + name.toUpperCase() + ">>>threw>>>" + String(e).slice(0, 60)); }
+  try { const v = await describeTool(name); text("DESC" + name.toUpperCase() + ">>>" + typeof v + ">>>" + String(v).slice(0, 60)); }
+  catch (e) { text("DESC" + name.toUpperCase() + ">>>threw>>>" + String(e).slice(0, 60)); }
+  try { const v = await searchTools(name); text("SEARCH" + name.toUpperCase() + ">>>" + JSON.stringify(v).slice(0, 80)); }
+  catch (e) { text("SEARCH" + name.toUpperCase() + ">>>threw>>>" + String(e).slice(0, 60)); }
+}
+const ran = await tools.bash({ command: "printf 'HIDDENBYTES\\n'" });
+text("BASH>>>" + JSON.stringify(ran).slice(0, 120));
+`;
+    const hiddenConfig = {
+      integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"], hideTools: ["grep", "find", "ls"] },
+    };
+    const hidden = await runCase({
+      label: "hide-tools",
+      config: hiddenConfig,
+      plan: { steps: [{ calls: [{ tool: "codemode", args: { code: script }, callId: "script" }] }], finalText: "hideTools complete" },
+      tools: "read,grep,edit,bash,find,ls,codemode",
+      binary: pinned,
+    });
+    assertStarted(hidden);
+    const result = text(resultOf(hidden, "probe-script"));
+    t.diagnostic(`hide-tools codemode result:\n${result}`);
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+    // The pinned sandbox throws on member access for a name outside its catalog:
+    // `throws,throws,throws,function` is the strongest form of "not callable".
+    assert.ok(sectionOf(result, "TYPES").startsWith("throws,throws,throws,function"), `hidden tools must not be callable: ${sectionOf(result, "TYPES")}`);
+    assert.ok(sectionOf(result, "ALL").startsWith("false,false,false>>>true"), `ALL_TOOLS must omit hidden names and keep bash: ${sectionOf(result, "ALL")}`);
+    for (const name of ["grep", "find", "ls"]) {
+      const upper = name.toUpperCase();
+      // Observed pinned-host shapes for a name outside the catalog: api() answers a
+      // "no namespace or tool named" search string, describeTool() is undefined,
+      // searchTools() is an empty list.
+      assert.ok(sectionOf(result, `API${upper}`).includes(`no namespace or tool named "${name}"`), `api(${name}) must omit it: ${sectionOf(result, `API${upper}`)}`);
+      assert.ok(sectionOf(result, `DESC${upper}`).startsWith("undefined>>>undefined"), `describeTool(${name}) must be undefined: ${sectionOf(result, `DESC${upper}`)}`);
+      assert.ok(sectionOf(result, `SEARCH${upper}`).startsWith("[]"), `searchTools(${name}) must be empty: ${sectionOf(result, `SEARCH${upper}`)}`);
+    }
+    assert.ok(sectionOf(result, "BASH").includes("HIDDENBYTES"), `bash still executes host bytes: ${sectionOf(result, "BASH")}`);
+    const inventoryEntries = inventory(hidden);
+    for (const name of ["grep", "find", "ls"]) {
+      assert.equal(inventoryEntries.find((e) => e.name === name)?.exposure, "hidden", `${name} registered hidden in the host inventory`);
+    }
+    // Gate-off native control: same script, no hideTools — the catalog is unchanged.
+    const native = await runCase({
+      label: "hide-tools-off",
+      config: REPLACEMENTS_WITH_BASH,
+      plan: { steps: [{ calls: [{ tool: "codemode", args: { code: script }, callId: "script" }] }], finalText: "hideTools off complete" },
+      tools: "read,grep,edit,bash,find,ls,codemode",
+      binary: pinned,
+    });
+    assertStarted(native);
+    const nativeResult = text(resultOf(native, "probe-script"));
+    assert.ok(sectionOf(nativeResult, "TYPES").startsWith("function,function,function"), `gate-off native catalog unchanged: ${sectionOf(nativeResult, "TYPES")}`);
+    assert.ok(sectionOf(nativeResult, "ALL").startsWith("true,true,true>>>true"), `gate-off ALL_TOOLS keeps grep/find/ls: ${sectionOf(nativeResult, "ALL")}`);
   });
 
   test("direct search calls retain text/details and structured presence without schema rejection (G1/T4)", async (t) => {

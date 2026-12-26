@@ -81,7 +81,11 @@ the default plans and recorded arm lists stay unchanged. The typed-search-operat
 (it is stock `S` plus only `features.searchOperations` on, written through the context-gate
 layer) is likewise selectable through `--arms` on `repos`, `arch`, `hard`, `workflow` and
 `tooling`; no default plan selects it, so unselected runs keep the query-first surface
-byte-identical.
+byte-identical. The catalog-consolidation arm `SH` (stock `S` plus only
+`integration.hideTools: ["grep", "find", "ls"]` through the global integration layer) is
+likewise selectable on `repos`, `arch`, `hard`, `workflow` and `tooling`, gated default-off
+and in no default plan; unselected runs keep the native catalog byte-identical, and `SH`
+absent is the native control (`hideTools: []`).
 
 The `scale` turn caps are decoupled from the verdict: caps are doubled so one-file-per-turn work
 still finishes (multi-read 10, multi-edit 8, contract-edit 6, large 10, control 8; wall time

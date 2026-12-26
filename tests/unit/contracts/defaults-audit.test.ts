@@ -60,6 +60,15 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "the host's own execution unless its added form is used; grep, write, find and ls stay host-owned; " +
       "a declined gate leaves them native as the compatibility fallback",
   },
+  "integration.hideTools": {
+    value: [],
+    status: "documented",
+    evidence:
+      "context-engine roadmap T7 (S2): same-name grep/find/ls register with exposure hidden only when a " +
+      "user/global/session layer lists them under replacement mode and the ADR-0012 gate allows; the shipped " +
+      "empty default keeps the native catalog byte-identical, project layers cannot change it, and a name also " +
+      "listed in replaceTools is a conflict",
+  },
   "providers.structural": {
     value: "cie",
     status: "documented",

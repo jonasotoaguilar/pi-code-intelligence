@@ -26,6 +26,7 @@ import {
   type ExtensionAPI,
   type GrepToolDetails,
   type ToolDefinition,
+  type ToolExposure,
 } from "@earendil-works/pi-coding-agent";
 import Type, { type Static } from "typebox";
 
@@ -95,6 +96,13 @@ export interface GrepReplacementDeps {
   allowedTools?(): readonly string[];
   /** Role and model profile recorded on the request; configuration owns the values. */
   defaults?(): { readonly role: string; readonly modelProfile: string };
+  /**
+   * Declared exposure. Absent is the host's direct declaration (the active replacement). The T7
+   * catalog consolidation registers `hidden` instead: same host delegation, no enrichment block,
+   * and the pinned host then excludes the name from direct declarations and every Code Mode
+   * discovery/catalog surface.
+   */
+  exposure?: ToolExposure;
   /** Same budget helper `explore` uses; the deadline bounds the whole enrichment. */
   budgets?: Partial<ExploreBudgets>;
   now?: () => number;
@@ -481,6 +489,9 @@ export function createGrepReplacementTool(
       // notices, its details and its errors are the ones the model already relies on.
       const native = createGrepToolDefinition(cwdOf(ctx) ?? process.cwd());
       const result = await native.execute(toolCallId, { ...params }, signal, onUpdate, ctx);
+      if (deps.exposure === "hidden") {
+        return result;
+      }
       const text = nativeText(result);
       if (text === undefined) {
         return result;
@@ -505,6 +516,7 @@ export function createGrepReplacementTool(
     promptSnippet: GREP_PROMPT_SNIPPET,
     promptGuidelines: [...GREP_PROMPT_GUIDELINES],
     parameters: GrepReplacementInputSchema,
+    ...(deps.exposure === undefined ? {} : { exposure: deps.exposure }),
     execute,
   } as unknown as ToolDefinition<typeof GrepReplacementInputSchema, GrepToolDetails | undefined>;
 }

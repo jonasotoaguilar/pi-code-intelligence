@@ -125,6 +125,8 @@ import { registerSearchTool } from "./tools/search.ts";
 import { BASH_REPLACEMENT_TOOL_NAME, createBashReplacementTool } from "./tools/bash.ts";
 import { EDIT_REPLACEMENT_TOOL_NAME, createEditReplacementTool } from "./tools/edit.ts";
 import { GREP_REPLACEMENT_TOOL_NAME, createGrepReplacementTool } from "./tools/grep.ts";
+import { FIND_HIDDEN_TOOL_NAME, createHiddenFindTool } from "./tools/find.ts";
+import { LS_HIDDEN_TOOL_NAME, createHiddenLsTool } from "./tools/ls.ts";
 import { READ_REPLACEMENT_TOOL_NAME, createReadReplacementTool } from "./tools/read.ts";
 import type { ExplorePlan } from "./tools/explore.ts";
 import { registerRecallTool } from "./tools/recall.ts";
@@ -498,7 +500,7 @@ function replacementPlanAtLoad(agentDir: () => string): ReplacementRegistrationP
     return planReplacementRegistration(loaded.config.integration, process.env);
   } catch {
     // A configuration that cannot be read proves no mode, so nothing is registered.
-    return { mode: "augmented", requested: [], registered: [], skipped: [] };
+    return { mode: "augmented", requested: [], registered: [], skipped: [], hiddenRequested: [], hidden: [], hiddenSkipped: [] };
   }
 }
 
@@ -910,7 +912,9 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
    */
   const replacement = replacementPlanAtLoad(agentDir);
   if (replacement.gate?.status === "declined") {
-    process.stderr.write(`${replacementGateDiagnostic(replacement.gate, replacement.requested)}\n`);
+    process.stderr.write(
+      `${replacementGateDiagnostic(replacement.gate, [...replacement.requested, ...replacement.hiddenRequested])}\n`,
+    );
   }
   const gateReport = replacementGateReport(replacement);
 
@@ -1769,6 +1773,25 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
         descriptionLoadout,
       ),
     );
+  }
+  // T7 catalog consolidation: same gate, same load moment. Hidden registrations are not
+  // loadout carriers (a hidden tool is never declared, so there is no description to amend)
+  // and never coexist with the active replacement of the same name (the plan refuses both).
+  for (const name of replacement.hidden) {
+    if (name === GREP_REPLACEMENT_TOOL_NAME) {
+      pi.registerTool(
+        createGrepReplacementTool({
+          exposure: "hidden",
+          resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
+          authorization: () =>
+            authorizationPlan(box.state, pi, { lazyIndex: false }),
+        }),
+      );
+    } else if (name === FIND_HIDDEN_TOOL_NAME) {
+      pi.registerTool(createHiddenFindTool());
+    } else if (name === LS_HIDDEN_TOOL_NAME) {
+      pi.registerTool(createHiddenLsTool());
+    }
   }
   if (replacement.registered.includes(EDIT_REPLACEMENT_TOOL_NAME)) {
     // Same gate, same moment, and nothing to compose: every file of a batch is applied by the

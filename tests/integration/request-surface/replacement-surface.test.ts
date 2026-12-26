@@ -72,6 +72,16 @@ const REPLACEMENT_CONFIG = {
   features: { search: false },
 };
 
+/** T7: grep/find/ls registered hidden instead of replaced; read/edit/bash stay actively replaced. */
+const HIDE_CONFIG = {
+  integration: {
+    mode: "replacement",
+    replaceTools: ["read", "edit", "bash"],
+    hideTools: ["grep", "find", "ls"],
+  },
+  features: { search: false },
+};
+
 /** ADR-0009: the pre-registration gate admits a same-name registration only with this off. */
 const SETTLED_ENV = { GENTLE_PI_QUIET_TOOLS: "0" };
 
@@ -123,6 +133,8 @@ interface CaseInput {
   readonly tools?: string;
   /** Adds `--no-builtin-tools`, which empties the default active list and leaves extension tools. */
   readonly noBuiltinTools?: boolean;
+  /** `--exclude-tools` value, when a case measures the exclusion path. */
+  readonly excludeTools?: string;
   readonly config?: unknown;
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
@@ -177,6 +189,7 @@ async function firstRequest(input: CaseInput): Promise<HostRequest> {
     PROBE_MODEL,
     ...(input.tools === undefined ? [] : ["--tools", input.tools]),
     ...(input.noBuiltinTools === true ? ["--no-builtin-tools"] : []),
+    ...(input.excludeTools === undefined ? [] : ["--exclude-tools", input.excludeTools]),
     "-p",
     "say done",
     "--mode",
@@ -560,4 +573,82 @@ test("measurement, not an assertion: with the package but grep not selected, the
   // The run itself did happen, and the names it declared are reported: without that the two
   // diagnostics above would describe an empty request.
   assert.ok(names(request).length > 0, "the host declared its tools to the first request");
+});
+
+/**
+ * T7 direct-request surface: with hideTools on, grep/find/ls register hidden, so the first
+ * request declares none of them even when `--tools` names them explicitly. The host's
+ * pro-bash rule (bash selected, grep/find/ls all absent) is therefore expected to fire —
+ * observed here and documented, not blocked: the owned bash purpose clause/guidelines are
+ * the package's mitigation, and bash itself stays untouched. Gate-off (scenario (b) above)
+ * keeps the native/active catalog byte-identical.
+ */
+test("(e) hideTools: no grep/find/ls declaration even with --tools naming them; the host pro-bash rule re-arms (observed)", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  const request = await firstRequest({
+    label: "hide-tools",
+    packageLoaded: true,
+    tools: FULL_SURFACE,
+    config: HIDE_CONFIG,
+    env: SETTLED_ENV,
+  });
+  t.diagnostic(`hide-tools declared: ${names(request).join(",")}`);
+  for (const name of ["grep", "find", "ls"]) {
+    assert.equal(occurrences(request, name), 0, `${name} is not declared: ${names(request).join(",")}`);
+  }
+  assertSurface(request, ["read", "edit", "bash"], []);
+  assert.equal(request.systemPrompt.includes("- grep:"), false, "no grep <tools> line reaches the request");
+  // Observed, pinned: hiding all three satisfies the host rule's condition when bash is
+  // selected, so the rule returns. This is the documented cost of consolidation; the owned
+  // bash snippet/purpose clause still reach the request beside it.
+  t.diagnostic(`hide-tools pro-bash rule present: ${String(request.systemPrompt.includes(HOST_PRO_BASH_RULE))}`);
+  for (const line of bashLines(request)) t.diagnostic(`hide-tools bash line: ${line}`);
+  assert.equal(
+    request.systemPrompt.includes(HOST_PRO_BASH_RULE),
+    true,
+    "the host pro-bash rule re-arms when grep/find/ls are all hidden (documented T7 cost)",
+  );
+  assertPackageBash(request);
+});
+
+test("(f) hideTools with an explicit --tools grep,find,ls allowlist still declares none of them", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  const request = await firstRequest({
+    label: "hide-tools-explicit",
+    packageLoaded: true,
+    tools: "read,grep,find,ls",
+    config: HIDE_CONFIG,
+    env: SETTLED_ENV,
+  });
+  t.diagnostic(`hide-tools explicit declared: ${names(request).join(",")}`);
+  for (const name of ["grep", "find", "ls"]) {
+    assert.equal(occurrences(request, name), 0, `${name} stays hidden under an explicit allowlist`);
+  }
+  assert.equal(occurrences(request, "read"), 1, "read is still declared once");
+});
+
+test("(g) --exclude-tools grep,find,ls removes them under the active-replacement config too", async (t) => {
+  if (host === undefined) {
+    t.skip(SKIP_HOST);
+    return;
+  }
+  const request = await firstRequest({
+    label: "exclude-tools",
+    packageLoaded: true,
+    tools: FULL_SURFACE,
+    excludeTools: "grep,find,ls",
+    config: REPLACEMENT_CONFIG,
+    env: SETTLED_ENV,
+  });
+  t.diagnostic(`exclude-tools declared: ${names(request).join(",")}`);
+  for (const name of ["grep", "find", "ls"]) {
+    assert.equal(occurrences(request, name), 0, `${name} excluded by --exclude-tools`);
+  }
+  assertNoDuplicateNames(request);
 });

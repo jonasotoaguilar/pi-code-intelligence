@@ -15,7 +15,7 @@ describe("DEFAULT_CONFIG", () => {
   it("is the documented safe baseline", () => {
     assert.deepEqual(DEFAULT_CONFIG, {
       schemaVersion: 1,
-      integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"] },
+      integration: { mode: "replacement", replaceTools: ["read", "edit", "bash"], hideTools: [] },
       providers: { structural: "cie", textual: "ripgrep" },
       features: {
         augmentation: false,
@@ -477,6 +477,43 @@ describe("resolveConfig project layer safety", () => {
     assert.deepEqual(protectedPaths, ["integration.mode", "integration.replaceTools"]);
   });
 
+  it("never lets a project enable hideTools (tool ownership), but global/session layers may", () => {
+    const project = resolve({
+      projectTrusted: true,
+      project: { integration: { hideTools: ["grep", "find", "ls"] } },
+    });
+    assert.deepEqual(project.config.integration.hideTools ?? [], []);
+    assert.ok(project.diagnostics.some((d) => d.layer === "project" && d.code === "protected" && d.path === "integration.hideTools"));
+    const global = resolve({
+      projectTrusted: true,
+      global: { integration: { mode: "replacement", replaceTools: ["read"], hideTools: ["grep", "find"] } },
+    });
+    assert.deepEqual(global.config.integration.hideTools, ["grep", "find"]);
+    assert.equal(global.sources["integration.hideTools"], "global");
+  });
+
+  it("rejects hideTools outside replacement mode and overlapping an explicit replacement", () => {
+    const nonReplacement = resolve({
+      projectTrusted: true,
+      session: { integration: { mode: "augmented", replaceTools: [], hideTools: ["grep"] } },
+    });
+    assert.deepEqual(nonReplacement.config.integration.hideTools ?? [], []);
+    assert.ok(nonReplacement.diagnostics.some((d) => d.code === "conflict" && d.path.startsWith("integration.hideTools")));
+    const overlap = resolve({
+      projectTrusted: true,
+      session: { integration: { mode: "replacement", replaceTools: ["grep"], hideTools: ["grep", "find"] } },
+    });
+    assert.deepEqual(overlap.config.integration.hideTools ?? [], []);
+    assert.ok(overlap.diagnostics.some((d) => d.code === "conflict" && d.path === "integration.hideTools"));
+  });
+
+  it("validates hideTools entries and rejects duplicates", () => {
+    assert.equal(validateConfigLayer({ integration: { hideTools: ["ls", "grep"] } }).ok, true);
+    assert.equal(validateConfigLayer({ integration: { hideTools: ["read"] } }).ok, false);
+    assert.equal(validateConfigLayer({ integration: { hideTools: ["grep", "grep"] } }).ok, false);
+    assert.equal(validateConfigLayer({ integration: { hideTools: "grep" } }).ok, false);
+  });
+
   it("lets a project tighten privacy settings but not loosen them", () => {
     const loosen = resolve({
       projectTrusted: true,
@@ -859,6 +896,11 @@ describe("restartRequired", () => {
       session: { integration: { mode: "augmented", replaceTools: [] } },
     }).config;
     assert.deepEqual(restartRequired(before, after), ["integration.mode", "integration.replaceTools"]);
+    const hidden = resolve({
+      projectTrusted: true,
+      session: { integration: { mode: "replacement", replaceTools: ["read"], hideTools: ["find"] } },
+    }).config;
+    assert.deepEqual(restartRequired(before, hidden), ["integration.replaceTools", "integration.hideTools"]);
   });
 
   it("is empty when only live settings differ", () => {

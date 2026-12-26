@@ -80,7 +80,8 @@ export type ArmId =
   | "CO"
   | "SCG"
   | "COG"
-  | "SOP";
+  | "SOP"
+  | "SH";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -246,6 +247,8 @@ export interface ArmDefinition {
 export interface ArmIntegration {
   readonly mode: "replacement";
   readonly replaceTools: readonly Config["integration"]["replaceTools"][number][];
+  /** T7 hidden same-name registrations (bench SH arm only); every other arm leaves it undefined. */
+  readonly hideTools?: readonly NonNullable<Config["integration"]["hideTools"]>[number][];
 }
 
 /**

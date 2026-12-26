@@ -275,6 +275,8 @@ Rules for a read:
 
 Strategy: native-compatible **replacement** (same name, same contract), registered only under `integration.mode: "replacement"` with `grep` in `integration.replaceTools` and only when the pre-registration environment gate of [ADR-0012](../docs/adrs/0012-same-name-replacement.md) allows it; `grep` is not in the shipped default `replaceTools`, so the native `grep` stays untouched by default.
 
+**Hidden catalog form (T7).** `integration.hideTools` (startup-only, project-protected, default `[]`) may list `grep`, `find` and/or `ls`. Under `mode: "replacement"` and the same ADR-0012 gate, each listed name registers a same-name definition with `exposure: "hidden"` delegating to the host factory (grep reuses this definition parameterized on exposure, without the enrichment block). On the pinned 1.10.0 host a hidden tool is excluded from the active set and from the Code Mode callable catalog, so it disappears from direct declarations and from `tools.<name>`, `ALL_TOOLS`, `api()`, `searchTools()` and `describeTool()` alike; internal provider capability (search's own host factories) and `bash` are untouched. A name also in `replaceTools` is a config conflict (the layer is discarded) and the plan refuses it again: explicit replacement stays active and declared. `hideTools: []` (the default) registers nothing and the native catalog is byte-identical. Observed cost, pinned by `tests/integration/request-surface/replacement-surface.test.ts` (e): hiding all three while `bash` is selected re-arms the host's "Use bash for file operations like ls, rg, find" rule; the owned bash snippet/purpose clause remain beside it and nothing blocks bash. The mode report (`lib/pi/compat/mode.ts`) lists `hidden` separately from actively `replaced`.
+
 **Matching is immutable; only the model-facing text grows.** The replacement does not reproduce the host's grep: it delegates to the host's own `createGrepToolDefinition` and returns that result object as it is. The ripgrep stream, the exact-hit order, the exhaustiveness, the `ignoreCase`/`literal`/`context`/`glob`/`limit` semantics, the match-limit notice, the truncation notice and every error message are therefore the host's, and `details` is literally the host's `GrepToolDetails` (`truncation?`, `matchLimitReached?`, `linesTruncated?`) because the renderer and the session state read it. `grep` declares no `outputSchema`, as the host does not. Enrichment travels in `content` only, after the unchanged matches, so dropping it leaves today's answer readable byte for byte.
 
 Parameters: the host's own objects, re-declared from its definition so names, descriptions and defaults cannot drift — `pattern` (required), `path`, `glob`, `ignoreCase`, `literal`, `context`, `limit`. The replacement adds none.
@@ -595,7 +597,7 @@ Precedence, lowest first:
 
 Rules, implemented in `contracts/config.ts` except where a bullet says it is still a requirement:
 
-- **Project config must be trusted.** An untrusted project layer is ignored, and project config cannot weaken security or change ownership silently: it cannot set `integration.mode` or `integration.replaceTools`.
+- **Project config must be trusted.** An untrusted project layer is ignored, and project config cannot weaken security or change ownership silently: it cannot set `integration.mode`, `integration.replaceTools` or `integration.hideTools`.
 - **Tighten-only set.** A project layer may only turn these off, never on: `output.retainRaw`, `telemetry.includeSource`, `telemetry.includePrompts`, `features.explore`, `features.search`, `features.searchOperations`, `features.recall`, `features.outputShaping`, `features.knowledgeRetrieval`, `features.autoTest`, `features.rewrite`, `features.plannerBudgets`, `features.projectContext`, `features.staticAnalysis`, `features.memoryContext`, `features.handoffContext`, `features.contextReuse`, `features.fieldedLexical`, `features.repositoryActivity`, `features.testIntelligence`, `features.verificationContext` and `features.semanticIntelligence` (`PROJECT_TIGHTEN_ONLY_PATHS` in `contracts/config.ts`; the removed keys `features.executionReuse`/`features.changeRetrieval`/`features.deduplication`/`features.handoff`/`features.indexSeeding`/`features.knowledgeIndex` are rejected as unknown, never silently accepted).
 - **Whole-layer rejection.** A layer that is invalid, or that leaves `integration` inconsistent, is discarded whole with a diagnostic while lower layers stay.
 - **Session ownership.** The session layer may change ownership, flagged as restart-required by `restartRequired()`.
@@ -608,7 +610,7 @@ The example below represents an initial safe baseline, not all features activate
 ```json
 {
   "schemaVersion": 1,
-  "integration": { "mode": "augmented", "replaceTools": [] },
+  "integration": { "mode": "augmented", "replaceTools": [], "hideTools": [] },
   "providers": { "structural": "cie", "textual": "ripgrep" },
   "features": {
     "augmentation": false, "prefetch": false, "failureRetrieval": false,
