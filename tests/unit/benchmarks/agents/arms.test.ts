@@ -15,6 +15,7 @@ import {
   PROMPT_ARMS,
   REPLACEMENT_ARMS,
   SEARCH_WORKFLOW_ARMS,
+  SURFACE_VARIANT_ARMS,
   WORKFLOW_ENV,
   armById,
   armExtensionPaths,
@@ -459,6 +460,37 @@ test("arm V is arm U plus the tool-local workflow contract extension", () => {
   assert.equal(v.integration, undefined);
   assert.equal(v.cellEnv, undefined, "V selects no prompt file and no env");
   assert.ok(existsSync(resolve(PACKAGE_ROOT, "benchmarks/agents/extensions/workflow-contract.ts")));
+});
+
+test("the surface-variant arms suppress rewrite (and search) exactly as declared", () => {
+  assert.deepEqual(SURFACE_VARIANT_ARMS.map((arm) => arm.id), ["SNORW", "SMIN"]);
+  const s = armById("S");
+  const snorw = armById("SNORW");
+  assert.deepEqual(featureLayerForArm(snorw), { features: { rewrite: false } });
+  assert.deepEqual([...snorw.tools], s.tools.filter((name) => name !== "rewrite"));
+  assert.deepEqual([...snorw.backendTools], ["search"]);
+  assert.deepEqual(snorw.integration, s.integration);
+  assert.deepEqual(snorw.cellEnv, s.cellEnv);
+  assert.deepEqual(snorw.extensions, s.extensions);
+  const resolvedRw = resolveConfig({ global: featureLayerForArm(snorw), projectTrusted: false });
+  assert.equal(resolvedRw.config.features.rewrite, false);
+  assert.equal(resolvedRw.config.features.search, true, "SNORW keeps production search on");
+  assert.equal(resolvedRw.diagnostics.length, 0, JSON.stringify(resolvedRw.diagnostics));
+
+  const smin = armById("SMIN");
+  assert.deepEqual(featureLayerForArm(smin), { features: { search: false, rewrite: false } });
+  assert.deepEqual([...smin.tools], s.tools.filter((name) => name !== "search" && name !== "rewrite"));
+  assert.deepEqual([...smin.backendTools], [], "SMIN declares no backend search tool");
+  assert.equal(
+    smin.extensions.some((extension) => extension.includes("search-intents")),
+    false,
+    "SMIN loads no bench search extension, unlike SI",
+  );
+  const resolvedMin = resolveConfig({ global: featureLayerForArm(smin), projectTrusted: false });
+  assert.equal(resolvedMin.config.features.search, false);
+  assert.equal(resolvedMin.config.features.rewrite, false);
+  assert.equal(resolvedMin.diagnostics.length, 0, JSON.stringify(resolvedMin.diagnostics));
+  assert.equal(ARMS.some((arm) => arm.id === "SNORW" || arm.id === "SMIN"), false, "never in the gate screen");
 });
 
 test("the new arms write only their own layer differences and resolve cleanly", () => {

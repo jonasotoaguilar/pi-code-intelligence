@@ -278,6 +278,55 @@ export const PRODUCT_SEARCH: ArmDefinition = {
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
 };
 
+/**
+ * Arm SNORW: arm S with `rewrite` registration suppressed (`features.rewrite: false`) and
+ * `rewrite` removed from the selected tool set, so its schema/description never reaches the
+ * model. Everything else is arm S exactly (production `search` on, bash replacement).
+ */
+export const PRODUCT_SEARCH_NO_REWRITE: ArmDefinition = {
+  id: "SNORW",
+  label: "product-search-no-rewrite",
+  summary:
+    "Arm S with features.rewrite=false and rewrite not selected: the rewrite declaration is removed " +
+    "from the prompt prefix; production search stays on.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS.filter((name) => name !== "rewrite")],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * Arm SMIN: arm S with both `search` and `rewrite` registration suppressed
+ * (`features.search: false`, `features.rewrite: false`) and both names removed from the
+ * selected tool set. Unlike SI (whose `search` is re-registered by a bench extension), SMIN
+ * declares neither tool, so it is the true both-off surface variant.
+ */
+export const PRODUCT_SEARCH_MINIMAL: ArmDefinition = {
+  id: "SMIN",
+  label: "product-search-minimal",
+  summary:
+    "Arm S with features.search=false and features.rewrite=false, neither tool selected and no " +
+    "bench search extension: the minimal declared surface.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS.filter((name) => name !== "search" && name !== "rewrite")],
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * The surface-variant arms, kept in their own list and out of `ARMS` and every recorded list so
+ * default suite plans and cell counts keep their meaning. Selectable through `selectableArms`
+ * on `workflow` and `tooling` only.
+ */
+export const SURFACE_VARIANT_ARMS: readonly ArmDefinition[] = [
+  PRODUCT_SEARCH_NO_REWRITE,
+  PRODUCT_SEARCH_MINIMAL,
+];
+
 /** Same as S, with native grep/find hidden from the selected tool set: one discovery entry point. */
 export const PRODUCT_SEARCH_ONLY: ArmDefinition = {
   id: "Q",
@@ -1001,6 +1050,12 @@ export function armDeviationNote(arm: ArmDefinition): string {
   if (arm.id === CONTEXT_ENGINE.id) {
     return "HEAD plus plannerBudgets/projectContext/staticAnalysis on; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner)";
   }
+  if (arm.id === PRODUCT_SEARCH_NO_REWRITE.id) {
+    return "HEAD shipped defaults plus features.rewrite=false in its bench layer; rewrite not selected";
+  }
+  if (arm.id === PRODUCT_SEARCH_MINIMAL.id) {
+    return "HEAD shipped defaults plus features.search=false and features.rewrite=false in its bench layer; neither tool selected";
+  }
   if (arm.id === PRODUCT_SEARCH.id) {
     return "HEAD shipped defaults (stock S arm, unmodified)";
   }
@@ -1216,6 +1271,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...CODEMODE_GUIDANCE_ARMS,
     ...SEARCH_OPERATIONS_ARMS,
     ...HIDE_TOOLS_ARMS,
+    ...SURFACE_VARIANT_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     VANILLA_CODEMODE,
@@ -1233,6 +1289,10 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // SI suppresses the package's production search registration so its bench extension can own
   // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
   if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };
+  // SNORW/SMIN suppress production registration of the declared-but-unused tools; only these
+  // flags are written, so every other arm's layer stays byte-identical.
+  if (arm.id === PRODUCT_SEARCH_NO_REWRITE.id) return { features: { rewrite: false } };
+  if (arm.id === PRODUCT_SEARCH_MINIMAL.id) return { features: { search: false, rewrite: false } };
   // SC opts into the first-party CIE structural provider through the global bench layer; only
   // this arm writes `providers`, so every other arm's layer stays byte-identical. Selecting a
   // structural provider is a global/user choice — the project-layer tighten-only restriction on

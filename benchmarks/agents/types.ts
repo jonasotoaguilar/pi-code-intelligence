@@ -83,7 +83,9 @@ export type ArmId =
   | "SCG"
   | "COG"
   | "SOP"
-  | "SH";
+  | "SH"
+  | "SNORW"
+  | "SMIN";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.

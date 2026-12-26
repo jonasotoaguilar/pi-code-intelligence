@@ -23,6 +23,7 @@ import {
   SEARCH_ADOPTION_ARMS,
   SEARCH_CIE_ARMS,
   SEARCH_WORKFLOW_ARMS,
+  SURFACE_VARIANT_ARMS,
   armById,
 } from "./arms.ts";
 import { ARCH_TASKS } from "./corpus/arch/tasks.ts";
@@ -504,7 +505,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     arms: [armById("A"), armById("S")],
     // S20 baseline aliases A-CM/BV are selectable here without changing the default A/S plan.
     // changing the default A/S plan.
-    selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS],
+    selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, ...SURFACE_VARIANT_ARMS],
   },
   tooling: {
     name: "tooling",
@@ -524,6 +525,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...CODEMODE_GUIDANCE_ARMS,
       ...SEARCH_OPERATIONS_ARMS,
       ...HIDE_TOOLS_ARMS,
+      ...SURFACE_VARIANT_ARMS,
     ],
   },
 };
