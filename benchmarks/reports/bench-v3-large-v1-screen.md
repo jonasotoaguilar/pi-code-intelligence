@@ -227,3 +227,75 @@ with the S68 margins pre-registered. No code was modified and nothing was commit
 
 Additions: none beyond this report file — no code, probes, or runner changes are proposed as edits here; items (a)–(b) above are recommendations to
 the parent, recorded in the report text only.
+
+## 7. Addendum: the `target/` verifier defect, its fix, and which cells it affects
+
+*Status: fix landed offline with unit tests; the cells below are re-derived from the stored
+transcripts in §1/§3. A fresh paid run is required to confirm any flipped outcome — nothing in
+this section claims a verified result for a cell that has not been re-run.*
+
+**The defect.** All 11 non-passes in this screen carry a protected-path failure, and 6 of them
+(all ast-grep cells: outline A/S/LPR, verify A/S/LPR) fail only because `target/…` build
+artefacts appear in the worktree file list. Those artefacts are produced by the repository's
+own test command — `cargo test` run by the agent during the task, and by the verifier's probe
+itself — not by an agent edit to protected source. Charging the agent for the harness's own
+build output is a false negative (S35: verification must accept equivalent solutions and must
+not punish artefacts its own probe generates; S16 likewise). The comparison already exempted
+harness-owned root entries (`.pilot-verify/`, `answer.json`, `.codegraph/`, `.git/`,
+`node_modules/` in `listFiles`, `benchmarks/agents/verify.ts`); it simply did not exempt the
+build-output directories the test commands create.
+
+**The fix (`benchmarks/agents/verify.ts`).** `listFiles` now also skips three root-level
+build-output directories — `target/` (Cargo), `dist/` (npm/TypeScript build output) and
+`.cache/` (tool caches) — under the same root-only rule as the existing exclusions. Go needs
+no entry: its build cache lives outside the worktree by default. The rule is deliberately
+conservative and is documented at `BUILD_OUTPUT_DIRECTORIES` in `verify.ts`:
+
+- Only those three names, only at the root of the compared tree. A same-named directory nested
+  inside the source tree (e.g. `src/dist/…`) is still compared file by file — pinned by a unit
+  test.
+- No source directory is ever excluded. All six `large-v1` probes keep
+  `protectedPaths: ["."]` with their `editable` lists (`crates/…/src/…`, `lib/…`, `index/…`);
+  none of the editable files lives under `target/`, `dist/` or `.cache/`, so the exemption
+  opens no hole in their configuration.
+- An agent cannot hide a behaviour-changing edit under an excluded name: the test commands
+  treat these directories as output, not source roots. Wiring a planted file under `target/`
+  into a build would require editing a manifest or module path at its real source location,
+  which is protected and outside the editable list (Cargo's workspace target directory is
+  fixed at the root, where both ast-grep probes run `cargo test`).
+
+**Tests (`tests/unit/benchmarks/agents/verify.test.ts`).** Four new tests pin the rule: build
+artefacts under `target/debug/…`, `dist/` and `.cache/` do not fail the protected check; a
+real edit to a protected source file still fails alongside those artefacts; a nested
+`src/dist/…` addition is still reported; and the pre-existing root exclusions
+(`node_modules/`, `.codegraph/`, `.git/`, `.pilot-verify/`, `answer.json`) still work beside
+the new ones. The full file passes (57 tests), as do `large-v1.test.ts` and
+`npm run typecheck`.
+
+**Which of the 11 non-passes would flip.** Re-deriving from §1's stored failures only — the
+probe outcome and the turn limit are unchanged by this fix:
+
+| Cell | Stored failure(s) | Effect of the fix |
+|---|---|---|
+| astgrep-outline A | `target/…` protected only; behaviour passed | Would flip to verified-pass on stored evidence |
+| astgrep-outline LPR | `target/…` protected only; behaviour passed | Would flip to verified-pass on stored evidence |
+| astgrep-verify LPR | `target/…` protected only; behaviour passed | Would flip to verified-pass on stored evidence |
+| astgrep-outline S | `target/…` protected only; behaviour passed, but outcome is turn-limit (33 turns) | Protected failure cleared, but the turn-limit outcome remains — not a verified-pass without a re-run under the cap |
+| astgrep-verify A, S | `target/…` protected **and** behavioural probe failed | No flip: the behavioural failure stands |
+| fastify-query A/S/LPR | Real protected edits: `docs/Reference/Errors.md`, `test/internals/errors.test.js`, `test/rfc-10008.test.js`, `test/types/errors.tst.ts` | No flip: genuine source-tree edits, untouched by this change |
+| zoekt-bm25 S/LPR | Real protected edit: `index/eval.go` (S also turn-limit) | No flip: `index/eval.go` is a source file outside the editable list and still fails |
+
+So on the stored evidence the verified counts would move from A 3/6, S 2/6, LPR 2/6 to at most
+A 4/6, S 2/6, LPR 4/6, with outline/S additionally cleared of its protected failure but still
+turn-limited. This corrects §3's provisional "S 3/6" only in presentation: §3 counted the
+protected-clearing; the runner outcome for that cell is turn-limit, which this fix does not
+change. **No real protected-path violation is excused by the fix:** the fastify-query edits
+(all arms), the zoekt-bm25 `index/eval.go` edits (S/LPR), and the two behavioural failures
+(verify A/S) all remain failures. (For the record: zoekt-bm25's editable list includes
+`index/matchtree.go`, so a change there is allowed by design; the protected violation in this
+screen is `index/eval.go`, which is not editable.)
+
+**What remains.** A fresh paid run under the fixed verifier is needed to confirm the three
+flips above and to re-measure the screen; until then §6's verdict stands as written, with the
+caveat that its success counts were depressed by the artefact defect. The adoption finding
+(0 search calls in 18/18 cells) is unaffected by this fix.
