@@ -73,6 +73,7 @@ const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts
 const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
 const CODEMODE_GUIDANCE_EXTENSION = "benchmarks/agents/extensions/codemode-guidance.ts";
 const DISCOVERY_V1_EXTENSION = "benchmarks/agents/extensions/discovery-v1.ts";
+const L1S_SEARCH_EXTENSION = "benchmarks/agents/extensions/l1s-search.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -1222,11 +1223,14 @@ export const CODEMODE_GUIDANCE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_
  * default plan, selectable only on `workflow`/`tooling`/`arch`/`hard`. Product defaults are
  * untouched — injecting these arms changes no shipped layer.
  *
- * Pending, deliberately unregistered: L1S (SEARCH_V1 schema + public limit 40 + caller route
- * cannot be expressed by the text seams — the real search factory is not parameterised for a
- * reduced schema), LN (tool rename) and LR/LPR (compact renderer), I/IL (inspect_files tool)
+ * Pending, deliberately unregistered: LR/LPR (compact renderer), I/IL (inspect_files tool)
  * and G0-G2 (native-grep observation/enrichment). Catalogue D is also unregistered: its id is
  * already the recorded gate arm in `ARMS`, so DR/DE isolate its two guides instead.
+ *
+ * L1S/LN are the exception to the text-seam mechanism below: they load `l1s-search.ts`, which
+ * suppresses the production registration (layer below) and re-registers the real
+ * `createSearchTool` handler under the exact SEARCH_V1 declaration (LN: name `code_search`,
+ * no alias), because the schema/limit and rename steps cannot be reached by the text seams.
  */
 function discoveryArm(
   base: ArmDefinition,
@@ -1282,6 +1286,18 @@ const DISCOVERY_LE: ArmDefinition = discoveryArm(DISCOVERY_LD, "LE", "discovery-
   "Text-only LE (L1S's schema/limit step is pending): LD text with the LE alternative guideline as the only search guideline.");
 const DISCOVERY_LP2: ArmDefinition = discoveryArm(DISCOVERY_LD, "LP2", "discovery-lp2",
   "Text-only LP2: LP with only the first sentence of P replaced; no new triggers.");
+
+// L1S: L0S's catalog plus the SEARCH_V1 declaration over the real handler, registered by the
+// bench extension (production search suppressed by the layer below, so the extension owns the
+// name). LN: same, declared as code_search with no simultaneous search alias; the production
+// handler still authorizes/labels evidence under its backend name `search` internally, so the
+// rename is exact at the declared surface and combined at backend-provenance level.
+const DISCOVERY_L1S: ArmDefinition = discoveryArm(DISCOVERY_L0S_BASE, "L1S", "discovery-l1s",
+  "LG with the SEARCH_V1 schema and public limit maximum 40 (also when limit is absent), handler defaults otherwise preserved; empty guidelines.",
+  { extensions: [PACKAGE_EXTENSION, L1S_SEARCH_EXTENSION] });
+const DISCOVERY_LN: ArmDefinition = discoveryArm(DISCOVERY_L1S, "LN", "discovery-ln",
+  "L1S with the search tool declared as code_search in every registry, no simultaneous search alias; description/snippet/schema preserved.",
+  { tools: [...NATIVE_TOOLS, "code_search"] });
 
 const DISCOVERY_CM: ArmDefinition = discoveryArm(
   CODE_ONLY,
@@ -1353,6 +1369,8 @@ export const DISCOVERY_V1_ARMS: readonly ArmDefinition[] = [
   DISCOVERY_L0S_BASE,
   DISCOVERY_LD,
   DISCOVERY_LG,
+  DISCOVERY_L1S,
+  DISCOVERY_LN,
   DISCOVERY_LP,
   DISCOVERY_LE,
   DISCOVERY_LP2,
@@ -1508,6 +1526,15 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // SI suppresses the package's production search registration so its bench extension can own
   // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
   if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };
+  // L1S/LN: suppress the production search registration so the bench l1s-search extension
+  // owns the declared name (search / code_search) over the real handler; rewrite off and no
+  // replacements, exactly like the rest of the L family.
+  if (arm.id === "L1S" || arm.id === "LN") {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "additive", replaceTools: [] },
+    };
+  }
   // SNORW/SMIN suppress production registration of the declared-but-unused tools; only these
   // flags are written, so every other arm's layer stays byte-identical.
   if (arm.id === PRODUCT_SEARCH_NO_REWRITE.id) return { features: { rewrite: false } };

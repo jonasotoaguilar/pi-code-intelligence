@@ -590,7 +590,7 @@ test("the new arms write only their own layer differences and resolve cleanly", 
 test("the discovery-v1 arms are selectable only, resolve cleanly, and never enter a default plan", () => {
   assert.deepEqual(
     DISCOVERY_V1_ARMS.map((arm) => arm.id),
-    ["SP", "L0S", "LD", "LG", "LP", "LE", "LP2", "CM", "RE", "DR", "DE", "DG", "SEDG", "SBSG", "E0"],
+    ["SP", "L0S", "LD", "LG", "L1S", "LN", "LP", "LE", "LP2", "CM", "RE", "DR", "DE", "DG", "SEDG", "SBSG", "E0"],
   );
   for (const arm of DISCOVERY_V1_ARMS) {
     assert.equal(armById(arm.id), arm, `${arm.id} resolves by its own id`);

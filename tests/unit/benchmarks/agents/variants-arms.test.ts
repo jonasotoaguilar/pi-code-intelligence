@@ -143,7 +143,7 @@ function effectiveProfile(arm: ArmDefinition): EffectiveProfile {
   };
 }
 
-const REGISTERED_IDS = ["SP", "L0S", "LD", "LG", "LP", "LE", "LP2", "CM", "RE", "DR", "DE", "SEDG", "SBSG", "E0", "DG"] as const;
+const REGISTERED_IDS = ["SP", "L0S", "LD", "LG", "L1S", "LN", "LP", "LE", "LP2", "CM", "RE", "DR", "DE", "SEDG", "SBSG", "E0", "DG"] as const;
 
 test("discovery-v1 arms register under their catalogue ids, in no default plan", () => {
   assert.deepEqual(DISCOVERY_V1_ARMS.map((arm) => arm.id).sort(), [...REGISTERED_IDS].sort());
@@ -159,11 +159,14 @@ test("discovery-v1 arms register under their catalogue ids, in no default plan",
     assert.equal(SUITES.agents.selectableArms?.some((arm) => arm.id === id) ?? false, false, `${id} is not selectable on agents`);
   }
   // Pending catalogue ids are not silently registered under a near-equivalent arm.
-  for (const id of ["L1S", "LN", "LR", "LPR", "G0", "G1", "G2", "IL"] as const) {
+  for (const id of ["LR", "LPR", "G0", "G1", "G2", "IL"] as const) {
     assert.throws(() => armById(id as never), new RegExp(`unknown arm ${id}`), `${id} stays pending`);
   }
   // Catalogue id D collides with the recorded gate arm D (ARMS), so the D-guide combination
   // stays unregistered under that id; DR/DE isolate the two guides instead (see DE/DR below).
+  // Catalogue id I likewise stays pending under its own id: historical arm I (native
+  // interception) already owns it, so discovery I cannot register there either.
+  assert.equal(DISCOVERY_V1_ARMS.some((arm) => arm.id === "I"), false, "discovery I is not registered over historical arm I");
   assert.equal(DISCOVERY_V1_ARMS.some((arm) => arm.id === "D"), false, "discovery D is not registered over gate arm D");
   assert.ok(ARMS.some((arm) => arm.id === "D" && arm.features.explore === true), "gate arm D keeps its recorded meaning");
 });

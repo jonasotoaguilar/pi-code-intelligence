@@ -93,6 +93,8 @@ export type ArmId =
   | "SP"
   | "DG"
   | "L0S"
+  | "L1S"
+  | "LN"
   | "LD"
   | "LG"
   | "LP"
