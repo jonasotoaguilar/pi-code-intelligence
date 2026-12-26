@@ -110,3 +110,10 @@ Feature: reevaluate, fix, simplify and optimize the Pi Code Intelligence core so
   - T17 F11 99b2452; F02/F15 068290a, fbabf08, cc15518
   - T18 F14 4559260
   - Slice boundaries: commits 36e807d (479 lines), eb346f4 (515 lines), fb295bc (350 lines), 068290a (335 lines), 5d024ed (892 lines) exceeded the ~400-line guidance; each is a single work unit (one defect family) and is recorded here so delivery shape can be chosen at publish time. No push, PR or merge has been done.
+- L4 (evidence, second half of the run):
+  - T5 53fea98 metrics v2; T19 11c30fb storage evaluation (docs/STORAGE_EVALUATION.md, benchmarks/storage/storage-probe.ts), 9293e38 batched fact writes (putFactsBatch, CIE_FACT_BATCH_SIZE 256)
+  - T20 9284833 integration matrix (cie-multiprocess 4/4, recall-concurrency 4/4, lifecycle-matrix 4/5 -> defect found)
+  - Provider freshness defect found by T20 fixed in 5efcca5 (stat fingerprint gate on manager-less cache hits); lifecycle-matrix now 5/5
+  - T6 L0 close 230d600 (tests/integration/l0-host-protocol.test.ts, docs/L0_HOST_PROTOCOL_EVIDENCE.md)
+  - Status: all F01-F15 findings fixed with regression tests; instruments repaired (slice 1 + scoring defects + metrics v2 + model matrix/quota); evaluation design documented; storage evaluated.
+  - Open before product optimization: E01-E22 runs with real models consume OpenCode Go quota and need explicit human authorization; tool-surface consolidation (T10/S37) depends on that evidence. No paid benchmark cell was executed.
