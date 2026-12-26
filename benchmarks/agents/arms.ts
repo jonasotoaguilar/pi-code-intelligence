@@ -74,6 +74,7 @@ const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts
 const CODEMODE_GUIDANCE_EXTENSION = "benchmarks/agents/extensions/codemode-guidance.ts";
 const DISCOVERY_V1_EXTENSION = "benchmarks/agents/extensions/discovery-v1.ts";
 const L1S_SEARCH_EXTENSION = "benchmarks/agents/extensions/l1s-search.ts";
+const LR_RENDERER_EXTENSION = "benchmarks/agents/extensions/lr-renderer.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -1223,7 +1224,7 @@ export const CODEMODE_GUIDANCE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_
  * default plan, selectable only on `workflow`/`tooling`/`arch`/`hard`. Product defaults are
  * untouched — injecting these arms changes no shipped layer.
  *
- * Pending, deliberately unregistered: LR/LPR (compact renderer), I/IL (inspect_files tool)
+ * Pending, deliberately unregistered: I/IL (inspect_files tool)
  * and G0-G2 (native-grep observation/enrichment). Catalogue D is also unregistered: its id is
  * already the recorded gate arm in `ARMS`, so DR/DE isolate its two guides instead.
  *
@@ -1299,6 +1300,18 @@ const DISCOVERY_LN: ArmDefinition = discoveryArm(DISCOVERY_L1S, "LN", "discovery
   "L1S with the search tool declared as code_search in every registry, no simultaneous search alias; description/snippet/schema preserved.",
   { tools: [...NATIVE_TOOLS, "code_search"] });
 
+// LR/LPR (R group): L1S's SEARCH_V1 declaration and real handler wrapped by the bench
+// compact renderer (lr-renderer.ts), which owns the `search` name exactly like L1S (the
+// layer below suppresses the production registration for LR/LPR too). LR keeps L1S's empty
+// guidelines; LPR adds P as the only guideline (the bench extension reads the variant from
+// the cell env). Retrieval/ranking unchanged; no product default moves.
+const DISCOVERY_LR: ArmDefinition = discoveryArm(DISCOVERY_L1S, "LR", "discovery-lr",
+  "L1S with the compact budget renderer (8 initial locations without explicit limit, max 40, 3200 visible UTF-8 bytes, 240 per snippet); retrieval and ranking unchanged.",
+  { extensions: [PACKAGE_EXTENSION, LR_RENDERER_EXTENSION] });
+const DISCOVERY_LPR: ArmDefinition = discoveryArm(DISCOVERY_L1S, "LPR", "discovery-lpr",
+  "LP surface (SEARCH_V1 text/schema plus P as the only search guideline) with the same compact budget renderer as LR; retrieval and ranking unchanged.",
+  { extensions: [PACKAGE_EXTENSION, LR_RENDERER_EXTENSION] });
+
 const DISCOVERY_CM: ArmDefinition = discoveryArm(
   CODE_ONLY,
   "CM",
@@ -1372,6 +1385,8 @@ export const DISCOVERY_V1_ARMS: readonly ArmDefinition[] = [
   DISCOVERY_L1S,
   DISCOVERY_LN,
   DISCOVERY_LP,
+  DISCOVERY_LR,
+  DISCOVERY_LPR,
   DISCOVERY_LE,
   DISCOVERY_LP2,
   DISCOVERY_CM,
@@ -1529,7 +1544,7 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // L1S/LN: suppress the production search registration so the bench l1s-search extension
   // owns the declared name (search / code_search) over the real handler; rewrite off and no
   // replacements, exactly like the rest of the L family.
-  if (arm.id === "L1S" || arm.id === "LN") {
+  if (arm.id === "L1S" || arm.id === "LN" || arm.id === "LR" || arm.id === "LPR") {
     return {
       features: { search: false, rewrite: false },
       integration: { mode: "additive", replaceTools: [] },

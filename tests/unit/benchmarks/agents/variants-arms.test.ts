@@ -144,7 +144,7 @@ function effectiveProfile(arm: ArmDefinition): EffectiveProfile {
   };
 }
 
-const REGISTERED_IDS = ["SP", "L0S", "LD", "LG", "L1S", "LN", "LP", "LE", "LP2", "CM", "RE", "DR", "DE", "SEDG", "SBSG", "E0", "DG"] as const;
+const REGISTERED_IDS = ["SP", "L0S", "LD", "LG", "L1S", "LN", "LP", "LR", "LPR", "LE", "LP2", "CM", "RE", "DR", "DE", "SEDG", "SBSG", "E0", "DG"] as const;
 
 test("discovery-v1 arms register under their catalogue ids, in no default plan", () => {
   assert.deepEqual(DISCOVERY_V1_ARMS.map((arm) => arm.id).sort(), [...REGISTERED_IDS].sort());
@@ -160,7 +160,7 @@ test("discovery-v1 arms register under their catalogue ids, in no default plan",
     assert.equal(SUITES.agents.selectableArms?.some((arm) => arm.id === id) ?? false, false, `${id} is not selectable on agents`);
   }
   // Pending catalogue ids are not silently registered under a near-equivalent arm.
-  for (const id of ["LR", "LPR", "G0", "G1", "G2", "IL"] as const) {
+  for (const id of ["G0", "G1", "G2", "IL"] as const) {
     assert.throws(() => armById(id as never), new RegExp(`unknown arm ${id}`), `${id} stays pending`);
   }
   // Catalogue id D collides with the recorded gate arm D (ARMS), so the D-guide combination

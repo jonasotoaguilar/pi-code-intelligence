@@ -99,6 +99,8 @@ export type ArmId =
   | "LD"
   | "LG"
   | "LP"
+  | "LR"
+  | "LPR"
   | "LE"
   | "LP2"
   | "CM"
