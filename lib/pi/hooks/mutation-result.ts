@@ -421,8 +421,15 @@ export async function mintVerifiedMutationEvidence(
       if (typeof oldText !== "string" || typeof newText !== "string" || newText.length === 0 || oldText === newText) return false;
       if (countOccurrences(finalText, newText) !== 1) return false;
       if (oldText.length > 0 && countOccurrences(finalText, oldText) !== 0) return false;
+      // F03/S43: a partial-line replacement never proves the model saw the whole line,
+      // and CRLF offsets are guesswork — fail open to a full read in both cases.
+      if (finalText.includes("\r")) return false;
       const at = finalText.indexOf(newText);
-      startLine = splitDeliveredLines(finalText.slice(0, at)).length + 1;
+      const endAt = at + newText.length;
+      const alignedStart = at === 0 || finalText[at - 1] === "\n";
+      const alignedEnd = endAt === finalText.length || finalText[endAt] === "\n";
+      if (!alignedStart || !alignedEnd) return false;
+      startLine = finalText.slice(0, at).split("\n").length;
       endLine = startLine + Math.max(1, splitDeliveredLines(newText).length) - 1;
       if (endLine > fileLines.length) return false;
     }
