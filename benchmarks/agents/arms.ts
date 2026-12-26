@@ -327,6 +327,63 @@ export const SURFACE_VARIANT_ARMS: readonly ArmDefinition[] = [
   PRODUCT_SEARCH_MINIMAL,
 ];
 
+/**
+ * Replacement-ablation arms: vanilla Pi (arm A's exact native tool selection, no `search`,
+ * no `rewrite`, no grep/find/ls hiding) plus exactly one same-name replacement. SMIN keeps
+ * the shipped replacement trio `[read, edit, bash]`; these arms split that trio so each
+ * replacement's prompt prefix (its own `promptSnippet`/`promptGuidelines`, which travel with
+ * its registration in `lib/pi/index.ts`) is charged to its own arm. They live in their own
+ * list, are appended to no default plan, and are selectable on `workflow`/`tooling` only.
+ * The layer pins `features.search`/`features.rewrite` off (both ship on) and the single
+ * replacement; see the early return in {@link featureLayerForArm}.
+ */
+function replacementAblationArm(
+  id: "SRD" | "SED" | "SBS",
+  label: string,
+  summary: string,
+  replaced: "read" | "edit" | "bash",
+): ArmDefinition {
+  return {
+    id,
+    label,
+    summary,
+    features: { explore: false, recall: false, outputShaping: false },
+    extensions: [PACKAGE_EXTENSION],
+    tools: NATIVE_TOOLS,
+    backendTools: [],
+    integration: { mode: "replacement", replaceTools: [replaced] },
+    cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  };
+}
+
+export const REPLACEMENT_ABLATION_READ: ArmDefinition = replacementAblationArm(
+  "SRD",
+  "single-read-replacement",
+  "Vanilla Pi plus this package's read replacement only (replaceTools [read]); no search, no rewrite, no grep replacement, no find/ls hiding.",
+  "read",
+);
+
+export const REPLACEMENT_ABLATION_EDIT: ArmDefinition = replacementAblationArm(
+  "SED",
+  "single-edit-replacement",
+  "Vanilla Pi plus this package's edit replacement only (replaceTools [edit]); no search, no rewrite, no grep replacement, no find/ls hiding.",
+  "edit",
+);
+
+export const REPLACEMENT_ABLATION_BASH: ArmDefinition = replacementAblationArm(
+  "SBS",
+  "single-bash-replacement",
+  "Vanilla Pi plus this package's bash replacement only (replaceTools [bash]); no search, no rewrite, no grep replacement, no find/ls hiding.",
+  "bash",
+);
+
+/** The single-replacement ablation arms, selectable on `workflow`/`tooling` only; never a default plan. */
+export const REPLACEMENT_ABLATION_ARMS: readonly ArmDefinition[] = [
+  REPLACEMENT_ABLATION_READ,
+  REPLACEMENT_ABLATION_EDIT,
+  REPLACEMENT_ABLATION_BASH,
+];
+
 /** Same as S, with native grep/find hidden from the selected tool set: one discovery entry point. */
 export const PRODUCT_SEARCH_ONLY: ArmDefinition = {
   id: "Q",
@@ -1056,6 +1113,9 @@ export function armDeviationNote(arm: ArmDefinition): string {
   if (arm.id === PRODUCT_SEARCH_MINIMAL.id) {
     return "HEAD shipped defaults plus features.search=false and features.rewrite=false in its bench layer; neither tool selected";
   }
+  if (REPLACEMENT_ABLATION_ARMS.some((candidate) => candidate.id === arm.id)) {
+    return `vanilla Pi plus integration.replaceTools [${arm.integration?.replaceTools.join(", ") ?? ""}] only; features.search=false and features.rewrite=false in its bench layer; native tool selection unchanged, nothing hidden`;
+  }
   if (arm.id === PRODUCT_SEARCH.id) {
     return "HEAD shipped defaults (stock S arm, unmodified)";
   }
@@ -1272,6 +1332,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...SEARCH_OPERATIONS_ARMS,
     ...HIDE_TOOLS_ARMS,
     ...SURFACE_VARIANT_ARMS,
+    ...REPLACEMENT_ABLATION_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     VANILLA_CODEMODE,
@@ -1293,6 +1354,15 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // flags are written, so every other arm's layer stays byte-identical.
   if (arm.id === PRODUCT_SEARCH_NO_REWRITE.id) return { features: { rewrite: false } };
   if (arm.id === PRODUCT_SEARCH_MINIMAL.id) return { features: { search: false, rewrite: false } };
+  // Ablation arms: vanilla Pi plus one replacement. The layer pins search/rewrite off (both
+  // ship on) and exactly that one replacement, so the resolved config differs from the shipped
+  // defaults only by those three keys; every other arm's layer stays byte-identical.
+  if (REPLACEMENT_ABLATION_ARMS.some((candidate) => candidate.id === arm.id)) {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "replacement", replaceTools: [...(arm.integration?.replaceTools ?? [])] },
+    };
+  }
   // SC opts into the first-party CIE structural provider through the global bench layer; only
   // this arm writes `providers`, so every other arm's layer stays byte-identical. Selecting a
   // structural provider is a global/user choice — the project-layer tighten-only restriction on

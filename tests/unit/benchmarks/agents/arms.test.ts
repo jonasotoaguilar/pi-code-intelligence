@@ -13,6 +13,7 @@ import {
   CONVENTIONAL_CODEGRAPH_TOOLS,
   K_ARMS,
   PROMPT_ARMS,
+  REPLACEMENT_ABLATION_ARMS,
   REPLACEMENT_ARMS,
   SEARCH_WORKFLOW_ARMS,
   SURFACE_VARIANT_ARMS,
@@ -21,6 +22,7 @@ import {
   armExtensionPaths,
   featureLayerForArm,
 } from "../../../../benchmarks/agents/arms.ts";
+import { SUITES } from "../../../../benchmarks/agents/plan.ts";
 
 /**
  * The four gate arms differ only in what the package exposes. These tests pin the matrix from
@@ -491,6 +493,66 @@ test("the surface-variant arms suppress rewrite (and search) exactly as declared
   assert.equal(resolvedMin.config.features.rewrite, false);
   assert.equal(resolvedMin.diagnostics.length, 0, JSON.stringify(resolvedMin.diagnostics));
   assert.equal(ARMS.some((arm) => arm.id === "SNORW" || arm.id === "SMIN"), false, "never in the gate screen");
+});
+
+test("the replacement-ablation arms differ from native A only by their one declared replacement", () => {
+  assert.deepEqual(REPLACEMENT_ABLATION_ARMS.map((arm) => arm.id), ["SRD", "SED", "SBS"]);
+  const native = armById("A");
+  const expected: Readonly<Record<string, readonly string[]>> = {
+    SRD: ["read"],
+    SED: ["edit"],
+    SBS: ["bash"],
+  };
+  for (const arm of REPLACEMENT_ABLATION_ARMS) {
+    const replaced = expected[arm.id];
+    assert.ok(replaced !== undefined, `${arm.id} has a declared replacement`);
+    assert.equal(armById(arm.id), arm, `${arm.id} resolves by its own id`);
+    assert.deepEqual(arm.features, { explore: false, recall: false, outputShaping: false }, `${arm.id} gate features match A`);
+    assert.deepEqual(arm.extensions, ["extensions/index.ts"], `${arm.id} loads only the package extension`);
+    assert.deepEqual(arm.tools, native.tools, `${arm.id} selects exactly A's native tools (no search/rewrite, no find/ls hiding)`);
+    assert.deepEqual(arm.backendTools, [], `${arm.id} declares no backend search tool`);
+    assert.equal(arm.promptsEnabled, undefined, `${arm.id} leaves the shipped prompt layer off, as A`);
+    assert.equal(arm.expectedHiddenTools, undefined, `${arm.id} hides no native tool`);
+    assert.deepEqual(arm.integration, { mode: "replacement", replaceTools: [...replaced] }, `${arm.id} integration`);
+    assert.deepEqual(arm.cellEnv, { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED }, `${arm.id} cell env`);
+    // The layer must pin search AND rewrite off (both ship on by default) and the single
+    // replacement; nothing else may deviate from the shipped defaults.
+    assert.deepEqual(
+      featureLayerForArm(arm),
+      { features: { search: false, rewrite: false }, integration: { mode: "replacement", replaceTools: [...replaced] } },
+      `${arm.id} layer`,
+    );
+    const resolved = resolveConfig({ global: featureLayerForArm(arm), projectTrusted: false });
+    assert.equal(resolved.diagnostics.length, 0, `${arm.id}: ${JSON.stringify(resolved.diagnostics)}`);
+    assert.equal(resolved.config.features.search, false, `${arm.id} resolves search off`);
+    assert.equal(resolved.config.features.rewrite, false, `${arm.id} resolves rewrite off`);
+    assert.equal(resolved.config.features.explore, false, `${arm.id} resolves explore off`);
+    assert.equal(resolved.config.features.recall, false, `${arm.id} resolves recall off`);
+    assert.equal(resolved.config.features.outputShaping, false, `${arm.id} resolves outputShaping off`);
+    assert.equal(resolved.config.features.augmentation, false, `${arm.id} resolves augmentation off (no description loadout)`);
+    assert.equal(resolved.config.features.contextReuse, false, `${arm.id} resolves contextReuse off`);
+    assert.equal(resolved.config.features.structuredToolOutputs, false, `${arm.id} resolves structuredToolOutputs off`);
+    assert.equal(resolved.config.features.autoTest, false, `${arm.id} resolves autoTest off`);
+    assert.equal(resolved.config.prompts.enabled, false, `${arm.id} resolves prompts off`);
+    assert.equal(resolved.config.integration.mode, "replacement", `${arm.id} resolves replacement mode`);
+    assert.deepEqual([...resolved.config.integration.replaceTools], [...replaced], `${arm.id} resolves exactly one replacement`);
+    assert.deepEqual([...(resolved.config.integration.hideTools ?? [])], [], `${arm.id} hides nothing`);
+    // The gate registers exactly the one declared name under the arm's own cell env — the
+    // replacement's snippet/guidelines travel with that one tool registration only.
+    const plan = planReplacementRegistration(resolved.config.integration, { ...arm.cellEnv });
+    assert.deepEqual([...plan.registered], [...replaced], `${arm.id} registers only ${replaced.join(",")}`);
+    assert.deepEqual([...plan.hidden], [], `${arm.id} registers no hidden tool`);
+    assert.equal(ARMS.some((candidate) => candidate.id === arm.id), false, `${arm.id} never enters the gate screen`);
+    for (const suiteName of ["workflow", "tooling"] as const) {
+      const suite = SUITES[suiteName];
+      assert.equal(suite.arms.some((candidate) => candidate.id === arm.id), false, `${arm.id} is in no ${suiteName} default plan`);
+      assert.ok(suite.selectableArms?.some((candidate) => candidate.id === arm.id), `${arm.id} is selectable on ${suiteName}`);
+    }
+    for (const suiteName of ["agents", "repos", "arch", "hard"] as const) {
+      const suite = SUITES[suiteName];
+      assert.equal(suite.selectableArms?.some((candidate) => candidate.id === arm.id) ?? false, false, `${arm.id} is not selectable on ${suiteName}`);
+    }
+  }
 });
 
 test("the new arms write only their own layer differences and resolve cleanly", () => {
