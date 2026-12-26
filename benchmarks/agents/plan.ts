@@ -436,7 +436,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, bare Pi plus this package, the shipped-guidance arm, and the same-name replacement
     // arm: the comparison the owner asked for, plus whether replacing beats adding.
     arms: [armById("A"), armById("C"), ...PROMPT_ARMS, ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS],
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS],
   },
   headroom: {
     name: "headroom",
@@ -472,6 +472,8 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...CODE_MODE_ARMS,
       ...SEARCH_OPERATIONS_ARMS,
       ...HIDE_TOOLS_ARMS,
+      ...SURFACE_VARIANT_ARMS,
+      ...REPLACEMENT_ABLATION_ARMS,
     ],
   },
   hard: {
@@ -479,7 +481,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Hard pilot plan (vulnerability and refactor tasks)",
     tasks: HARD_TASKS,
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS],
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS],
   },
   autotest: {
     name: "autotest",

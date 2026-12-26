@@ -320,7 +320,7 @@ export const PRODUCT_SEARCH_MINIMAL: ArmDefinition = {
 /**
  * The surface-variant arms, kept in their own list and out of `ARMS` and every recorded list so
  * default suite plans and cell counts keep their meaning. Selectable through `selectableArms`
- * on `workflow` and `tooling` only.
+ * on `workflow`, `tooling`, `arch`, `hard` and `repos`.
  */
 export const SURFACE_VARIANT_ARMS: readonly ArmDefinition[] = [
   PRODUCT_SEARCH_NO_REWRITE,
@@ -333,7 +333,7 @@ export const SURFACE_VARIANT_ARMS: readonly ArmDefinition[] = [
  * the shipped replacement trio `[read, edit, bash]`; these arms split that trio so each
  * replacement's prompt prefix (its own `promptSnippet`/`promptGuidelines`, which travel with
  * its registration in `lib/pi/index.ts`) is charged to its own arm. They live in their own
- * list, are appended to no default plan, and are selectable on `workflow`/`tooling` only.
+ * list, are appended to no default plan, and are selectable on `workflow`/`tooling`/`arch`/`hard`/`repos`.
  * The layer pins `features.search`/`features.rewrite` off (both ship on) and the single
  * replacement; see the early return in {@link featureLayerForArm}.
  */
@@ -377,7 +377,7 @@ export const REPLACEMENT_ABLATION_BASH: ArmDefinition = replacementAblationArm(
   "bash",
 );
 
-/** The single-replacement ablation arms, selectable on `workflow`/`tooling` only; never a default plan. */
+/** The single-replacement ablation arms, selectable on `workflow`/`tooling`/`arch`/`hard`/`repos`; never a default plan. */
 export const REPLACEMENT_ABLATION_ARMS: readonly ArmDefinition[] = [
   REPLACEMENT_ABLATION_READ,
   REPLACEMENT_ABLATION_EDIT,
