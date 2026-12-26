@@ -2467,6 +2467,40 @@ describe("searchOperations gate (T5 base)", () => {
     assert.match(textOf(denied), /unavailable|not-initialized|skipped|partial|empty/i, textOf(denied));
   });
 
+  test("gate on: symbol+tests reaches the textual call sites inside test blocks, not only the import line", async () => {
+    // Regression (T5b q11 gap): translating symbol+tests to a bare-name query made the
+    // pipeline skip textual search (structural definition answered), so the only test
+    // evidence was the test file's line-1 import relation. Explicit tests must mean the
+    // same as the query-first "which tests cover X?": textual call sites are reached.
+    await fixture.write("tests/refreshSession.test.ts", 'import { refreshSession } from "../src/session.ts";\n\nit("refreshes", () => {\n  refreshSession();\n});\n');
+    const testHash = await fixture.hash("tests/refreshSession.test.ts");
+    const callSite: Evidence = {
+      id: "text:tests/refreshSession.test.ts:4", kind: "text-match",
+      provenance: { provider: "ripgrep", operation: "rg --json", revision: testHash },
+      confidence: "verified", freshness: "current",
+      refs: [refTo(workspaceId(), testHash, "tests/refreshSession.test.ts", 4, 4)],
+      mode: "literal", line: 4, preview: "refreshSession();",
+    };
+    const structural = fakeStructural({
+      search: (q) => evidenceResult(q.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (q) => evidenceResult(q.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const textual = fakeTextual(() => evidenceResult([callSite]));
+    const tool = createSearchTool(deps({ structural, textual, searchOperations: true })) as unknown as Registered;
+    const out = await tool.execute("ops-sym-tests", { queries: [{ type: "symbol", name: "refreshSession", relations: ["tests"] }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.equal((out["details"] as Details).mode, "tests");
+    assert.ok(textual.searches.length > 0, "tests relation must reach textual search for call sites");
+    const structured = out["structuredContent"] as ExploreResult;
+    const testItems = structured.groups.find((g) => g.group === "test")?.items ?? [];
+    assert.ok(testItems.some((i) => i.relativePath === "tests/refreshSession.test.ts" && i.startLine <= 4 && 4 <= i.endLine), JSON.stringify(testItems));
+    assert.ok(testItems.some((i) => !(i.startLine === 1 && i.endLine === 1)), "call-site evidence present, not only the line-1 import");
+    // Query-first parity: the equivalent natural-language question reaches the same call site.
+    const queryFirst = createSearchTool(deps()) as unknown as Registered;
+    const qf = await queryFirst.execute("qf-tests", { query: "which tests cover refreshSession?" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(qf), /mode=tests/, textOf(qf));
+  });
+
   test("gate on: auth and scope denial reach no provider (text and symbol)", async () => {
     const structural = fakeStructural();
     const textual = fakeTextual(() => evidenceResult([]));

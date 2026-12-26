@@ -1982,7 +1982,14 @@ export function createSearchTool(
       const relations = ((item["relations"] as string[] | undefined) ?? []) as SearchSymbolRelation[];
       intents = EVIDENCE_INTENTS.filter((candidate) => relations.includes(candidate as SearchSymbolRelation)) as EvidenceIntent[];
       mode = relations.includes("tests") ? "tests" : relations.includes("callers") ? "callers" : relations.includes("impact") ? "impact" : relations.includes("related") ? "related" : "symbol";
-      params = { query: item["name"] as string, ...shared } as SearchInput;
+      // A tests relation must carry the same tests-demand semantics as the query-first
+      // "which tests cover X?" question: a bare-name query is a structural definition
+      // lookup, so the pipeline skips textual search once the definition answers and
+      // the only reachable test evidence is the test file's import line. Phrasing the
+      // ask (as callers/impact already do via `structuralQueryFor`) reaches the calls
+      // inside test blocks; multiple relations still travel as `intents` above.
+      const name = item["name"] as string;
+      params = { query: relations.includes("tests") ? `which tests cover ${name}?` : name, ...shared } as SearchInput;
       runOpts = { suppressStructuralFallback: true };
     }
     const withIntents = (details: SearchToolDetails): SearchToolDetails => intents.length > 1 ? { ...details, intents } : details;

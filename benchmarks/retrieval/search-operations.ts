@@ -29,10 +29,10 @@ import type { ArmOutput, GoldQuery, RetrievedItem } from "./types.ts";
  * not a strawman. Selecting nothing here changes no retrieval benchmark behaviour.
  *
  * Honest gaps are recorded, not smoothed over:
- * - q11: the `symbol`+`tests` op returns test-file import lines, not the gold `it` blocks, so
- *   range recall is 0 while arm A reaches the calls inside those blocks. (See roadmap Log.)
  * - Precision denominators are the returned items only; for no-gold q18 recall/precision have
- *   no denominator and only abstention is scored.
+ *   no denominator and only abstention is scored. (The former q11 gap — `symbol`+`tests`
+ *   returning only the test file's import line — is closed: the op now carries the same
+ *   tests-demand phrasing as query-first, reaching the calls inside the gold `it` blocks.)
  */
 
 const BUDGET_TOKENS = 2_000;

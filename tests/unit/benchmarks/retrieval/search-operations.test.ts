@@ -108,10 +108,12 @@ test("offline six-query comparison vs query-first A (existing retrieval fixture,
     assert.equal(q09.opsRangeRecall10, 1, "callers op reaches all four gold ranges in top 10");
 
     const q11 = byId.get("q11-code2test-validate")!;
-    // Honest gap (recorded in the roadmap Log): the symbol/tests op returns the test
-    // file's import line, not the gold `it` blocks, so its range recall is 0 while the
-    // query-first textual baseline reaches the calls inside those blocks.
-    assert.equal(q11.opsRangeRecall10, 0);
+    // The symbol+tests op must resolve the calls inside both gold `it` blocks (the
+    // test file's line-1 import alone is not a match); same semantics as the
+    // query-first tests question and arm A.
+    assert.equal(q11.opsRangeRecall10, 1, JSON.stringify(q11));
+    assert.equal(q11.opsFileRecall10, 1);
+    assert.equal(q11.note, undefined);
     assert.ok(q11.aRangeRecall10 > 0, `A=${String(q11.aRangeRecall10)}`);
 
     const q14 = byId.get("q14-config-key")!;
