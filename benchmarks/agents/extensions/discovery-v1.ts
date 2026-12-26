@@ -27,6 +27,8 @@
  * Every literal comes from `../variants/discovery-v1.ts`; nothing is re-typed here.
  */
 
+import { writeFileSync } from "node:fs";
+
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import Type from "typebox";
 
@@ -44,6 +46,22 @@ import { CODEMODE_GUIDANCE_SECTION_KEY } from "./codemode-guidance.ts";
 
 /** Cell-env key that selects the catalogue variant this extension applies. */
 export const DISCOVERY_V1_ENV = "PI_DISCOVERY_V1_VARIANT";
+
+/**
+ * Where this extension records the host's own hidden-declaration set for the cell.
+ *
+ * The host contract (ADR-0012 \u00a74, interface benchmark \u00a76): a `hiddenDeclarations` name stays in
+ * the transcript's system message by contract and is removed only from the request the model
+ * receives, so a transcript-only reader cannot tell "hidden" from "declared". The set the host
+ * actually hid is on `systemPromptOptions.hiddenTools` at `before_agent_start`; this extension
+ * writes it (host-evidenced, never arm-asserted) to the runner-named file in the cell's agent
+ * directory, and the runner subtracts exactly that set before judging declared tools. Absent
+ * evidence hides nothing, so a carrier the host failed to hide still aborts the cell.
+ */
+export const DISCOVERY_V1_HIDDEN_OUT_ENV = "PI_DISCOVERY_V1_HIDDEN_OUT";
+
+/** File name inside the cell's isolated agent directory (see {@link DISCOVERY_V1_HIDDEN_OUT_ENV}). */
+export const DISCOVERY_V1_HIDDEN_FILE = "discovery-v1-hidden.json";
 
 /** The hidden carrier whose `prepareLoadout` hook rewrites declared descriptions. */
 export const DISCOVERY_V1_CARRIER_TOOL = "discovery_v1_probe";
@@ -97,6 +115,29 @@ export interface DiscoveryPromptOptions {
   selectedTools: string[];
   toolSnippets: Record<string, string>;
   toolGuidelines: Record<string, string[]>;
+  /** Host-computed declarations this request leaves out (read-only here; see the evidence note). */
+  hiddenTools?: readonly string[];
+}
+
+/**
+ * Records the host's hidden-declaration set where the runner named it, in the tool-owner
+ * recorder's shape: written at `before_agent_start` (before the first system message the
+ * runner judges), failure swallowed so a recorder that cannot write leaves the cell
+ * undecided -- which for a carrier arm means the declared-tools check still aborts.
+ */
+function writeHiddenEvidence(options: DiscoveryPromptOptions): void {
+  const target = process.env[DISCOVERY_V1_HIDDEN_OUT_ENV];
+  if (target === undefined || target.length === 0) {
+    return;
+  }
+  try {
+    writeFileSync(
+      target,
+      `${JSON.stringify({ variant: process.env[DISCOVERY_V1_ENV] ?? null, hiddenTools: [...(options.hiddenTools ?? [])] })}\n`,
+    );
+  } catch {
+    // A recorder that fails must leave the cell unchanged: absence of evidence hides nothing.
+  }
 }
 
 /**
@@ -150,6 +191,7 @@ export function discoveryExtension(pi: ExtensionAPI): void {
   if (overrides === undefined) return;
   pi.on("before_agent_start", (event) => {
     applyDiscoveryOverrides(overrides, event.systemPromptOptions);
+    writeHiddenEvidence(event.systemPromptOptions);
     return undefined;
   });
   if (overrides.descriptions !== undefined && Object.keys(overrides.descriptions).length > 0) {

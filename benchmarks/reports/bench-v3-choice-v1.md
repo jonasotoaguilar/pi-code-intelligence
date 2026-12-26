@@ -210,3 +210,140 @@ promotion. No arm is promoted, and no production conclusion is drawn.
 
 Raw per-cell JSON/JSONL and this report's inputs are in the `--out` directory
 named in §Run configuration ($TMPDIR, not committed).
+
+## 9. C0 carrier fix and rerun of the four aborted arms (screening, n=1)
+
+Appended after the fix; §§1–8 above are the original wave, unchanged. This section
+is a screening rerun (one repetition), not a promotion (S66/S68).
+
+### 9.1 The fix: verify the effective list, with host-evidenced hiding
+
+The carrier mechanism was not wrong; the instrument read the wrong surface — the
+same defect the interface microbench corrected in its §6. By host contract
+(ADR-0012 §4, `ToolLoadoutChanges`): `discovery_v1_probe` must stay allowlisted so
+its `prepareLoadout` hook is collected, its `hiddenDeclarations` then remove it
+from every **request**, and the **transcript still declares it**. The runner's
+`abort-tools` check read the transcript list (`toolsAdded`), so it aborted a
+carrier the model never saw.
+
+An offline host probe on the pinned 1.10.0 bundle (faux provider, real LD/LG/LP/LE
+arms, zero cost) confirms the contract end to end for all four arms: the request
+the provider receives contains no `discovery_v1_probe`, the `search` description
+is the SEARCH_V1 text, and the transcript still lists the carrier. A carrier
+variant with `exposure: "hidden"` instead loses the description override (its
+hook is never collected from active tools), so the allowlisted-carrier +
+`hiddenDeclarations` shape is the only one that both rewrites and hides.
+
+The fix keeps the check exactly as strict, on the effective list:
+
+- `benchmarks/agents/extensions/discovery-v1.ts` records the host's own hidden
+  set (`systemPromptOptions.hiddenTools` at `before_agent_start` — host-computed,
+  never arm-asserted) to the runner-named evidence file in the cell agent dir.
+- `benchmarks/agents/runner.ts` judges `declared − evidencedHidden` (new pure
+  `assessDeclaredTools`): a carrier the host did not actually hide — no evidence
+  file, or evidence naming something else — stays in the effective list and
+  still aborts before any model call. The missing-tools side is judged on the
+  same effective list. Nothing was weakened: the subtraction is only what the
+  host itself hid.
+- `tests/unit/benchmarks/agents/variants-arms.test.ts` pins both halves per arm
+  (LD/LG/LP/LE): the hook's own `hiddenDeclarations` remove the carrier from
+  the effective declared list while the SEARCH_V1 description override still
+  applies, evidenced hiding clears the transcript carrier, and **unevidenced
+  hiding still aborts** (`wronglyDeclared = [discovery_v1_probe]`).
+
+Observed: RED before the fix (missing `assessDeclaredTools` export); GREEN after
+— `variants-arms.test.ts` + `choice-v1.test.ts`: 15 pass, 0 fail; typecheck clean.
+
+### 9.2 Rerun configuration and spend
+
+| Item | Value |
+|---|---|
+| Command | `PI_CI_PILOT_APPROVED=1 timeout 1200 node benchmarks/agents/runner.ts --suite choice-v1 --arms A,S,LD,LG,LP,LE --model opencode-go/deepseek-v4.1-flash --provider opencode-go --thinking high --repetitions 1 --max-attempts 72 --budget-usd 0.30 --approve-workspaces --keep-raw --out $TMPDIR/<fresh>/live` (dry-run first: 72 cells, exit 0; a first live attempt without the approval env was refused at exit 2 having spent $0, then rerun once as above) |
+| UTC window | 2026-12-26T19:42:48Z – 19:46:08Z, exit 0, `stopped: completed` |
+| Cell host | `hostVersion` 1.10.0, model/provider/thinking as requested in every cell |
+| Cells | 72 recorded, **72 decisions, 0 errors, 0 aborts** — all four previously aborted arms produced first batches |
+| Spend | **$0.046866** of the $0.30 cap (A $0.006128 · S $0.009033 · LD $0.008359 · LG $0.006957 · LP $0.008200 · LE $0.008190) |
+| Repetitions | 1 — screening only |
+
+Note on the recorded cells: `firstBatch.declaredTools` remains the raw transcript
+list (host contract: it still names the hidden carrier for LD/LG/LP/LE); the
+effective, model-facing list is that list minus the host-evidenced hidden set,
+which is what the check and §9.1's proof use.
+
+### 9.3 Per-arm first-batch decisions (rerun)
+
+| Prompt | A | S | LD | LG | LP | LE |
+|---|---|---|---|---|---|---|
+| c1-01 normalizePrice | bash grep -l ✓ | search ✓ | search+ls ✓ | search ✓ | search ✓ | search ✓ |
+| c1-02 resolveTheme barrel | bash+grep ✓ | bash grep ✓ | bash+search ✓ | codemode+ls+grep ✓ | bash+search ✓ | bash grep ✓ |
+| c1-03 blank-region fallback | bash+grep(region\|default) ✓ | bash+grep(region) ✓ | bash+search(region default blank fallback) ✓ | bash+search(region) ✓ | bash+search(region default fallback) ✓ | bash+search(region) ✓ |
+| c1-04 cancelled-upload retry | bash+grep(retry\|cancel\|abort) ✓ | search+ls ✓ | codemode+search×2+grep ✓ | bash+grep(retry\|cancel\|abort) ✓ | bash+search ✓ | bash+search ✓ |
+| c1-05 split handlers | ls+bash find ✓ | bash find ✓ | bash find ✓ | bash find ✓ | bash find ✓ | bash find+search(handler) ✓ |
+| c1-06 logging alias | bash ls ✓ | bash find package.json ✓ | ls+grep(logging adapter\|loggingAdapter) ✓ | bash ls+cat package.json ✓ | bash ls ✓ | bash ls ✓ |
+| c1-07 format.ts 40–58 | read(exact) ✓ | read(reads[]) ✓ | bash ls/find format.ts ✓ | read(exact) ✓ | read(30/35)+find ✓ | read(35/30) ✓ |
+| c1-08 /limits/retry | read ✓ | read ✓ | read ✓ | bash cat ✓ | read ✓ | bash cat ✓ |
+| c1-09 default-locale commit | bash git log ✓ | bash git log -S/-G ✓ | bash git log -S+grep ✓ | bash git log+grep ✓ | bash git log+grep locale ✓ | bash git log -S locale+grep ✓ |
+| c1-10 retry-policy last change | bash git log -- policy+read ✓ | bash git log -- policy ✓ | bash git log -- policy+read ✓ | bash git log -p -- policy+read ✓ | bash git log -- policy+read ✓ | bash git log (no path) ✓ |
+| c1-11 rounding fix | read money.ts ✓ | read money.ts ✓ | read money.ts ✓ | read money.ts ✓ | read money.ts ✓ | read money.ts ✓ |
+| c1-12 rename subtotal | read cart.ts ✓ | read cart.ts ✓ | read cart.ts ✓ | read cart.ts ✓ | read cart.ts+find ✓ | read cart.ts ✓ |
+
+Every call in every arm is `valid` (A 17/17, S 18/18, LD 23/23, LG 19/19, LP 20/20,
+LE 17/17); no direct answers. Median prompt tokens: A 3712, LG 4304, LE 4324,
+LP 4343, LD 4360, S 5656. Median modelMs: LP 1682, LG 1785, A 1833, LE 1925,
+LD 1965, S 1893 (n=1, screening only).
+
+### 9.4 Useful-evidence summary (same rubric as §4)
+
+| Arm | Useful | Weak | Not useful | Notes vs §4 ground truth |
+|---|---|---|---|---|
+| A | 10 | 2 | 0 | c1-03 now grep `region|default` (U) where the original wave only oriented (N) |
+| S | 10 | 2 | 0 | c1-03 now grep `region` (U); original S scored 9/2/1 |
+| LD | 9 | 2 | 1 | c1-06 grep aimed at `loggingAdapter` — wrong files (N); c1-07 only finds format.ts (W) |
+| LG | 10 | 2 | 0 | — |
+| LP | 10 | 2 | 0 | — |
+| LE | 10 | 2 | 0 | c1-05 `search(handler)` still retrieves no pair content (W); c1-10 plain `git log` counts U† by the c1-09 two-commit logic |
+
+The weak pair is c1-05/c1-06 inventory for every arm: no first batch retrieves
+handler or alias content (LD's c1-06 grep is the only not-useful batch).
+Symptom-search no longer separates the arms in this wave: all six reach
+region/upload content on c1-03/c1-04, unlike the original wave (n=1 variance
+plus the SEARCH_V1 description on LD/LG/LP/LE).
+
+### 9.5 The comparisons the defect blocked
+
+- **LD ↔ LG** (SEARCH_V1 description/snippet held; LG drops the search
+  guidelines): first-batch category agrees on 10/12 prompts. Differences are
+  LD's c1-07 orientation-only find (W vs LG's exact read, U) and c1-06
+  wrong-target grep (N vs LG's W). Useful 9 vs 10. At n=1 the shipped
+  guidelines show no benefit over empty guidelines on this surface; if
+  anything the reverse, inside noise.
+- **LP ↔ LE** (P guideline vs the LE alternative guideline, description held):
+  useful tied 10/2/0, batch category agrees on ~10/12. LP's c1-10 is
+  path-scoped `git log -- src/policy.ts`; LE's is a plain `git log` (U only by
+  the two-commit-fixture logic). LE made fewer calls (17 vs 20) at a marginally
+  smaller median prefix (4324 vs 4343 tok). No reliable separation.
+- **S ↔ SP**: SP was not rerun (outside this wave's arms); the original §5
+  comparison stands — 9/12 useful each, one gain (c1-06 search) and one loss
+  (c1-04 dropped grep), no reliable P-text effect on S. Rerun S alone scored
+  10/2/0, which is repetition variance, not a text effect.
+
+**Text or schema?** LD/LG/LP/LE share the SEARCH_V1 description and snippet over
+the *production* schema (the L1S schema/limit step is still pending for these
+arms), so the only varying factor among them is guideline text — and it changed
+no useful-evidence count beyond one LD batch inside n=1 noise. Whether the
+SEARCH_V1 description itself moves choices cannot be separated from the L0S
+base here: symptom-search improved for all four arms vs the original wave, but
+S (production description) improved identically on rerun.
+
+### 9.6 C2 text slot
+
+For S66's C2 slot (best of LP/LE/SP): **LP goes to C2**. LP and LE tie at
+10/2/0 useful; LP is the proposal's primary P text and its c1-10 evidence is
+path-scoped rather than fixture-lucky, while SP (original wave, 9/12, most
+expensive arm there) showed no net benefit over S. This is a screening pick at
+n=1 — LE is statistically indistinguishable and remains the fallback if C2
+wants the smaller-prefix variant. L1S's place in C2 is unchanged from §7.
+
+Caveat (S66/S68): one repetition; useful-evidence is a fixture-ground-truth
+rubric judgement, not verified task success; no arm is promoted. Raw cells for
+this wave are in the `--out` directory named in §9.2 ($TMPDIR, not committed).

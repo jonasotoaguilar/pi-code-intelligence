@@ -15,6 +15,7 @@ import {
 } from "./arms.ts";
 import { extractAutoTestDatabaseMetrics } from "./autotest-metrics.ts";
 import { materializeChoiceFixture } from "./corpus/choice-v1/workspace.ts";
+import { DISCOVERY_V1_ENV, DISCOVERY_V1_HIDDEN_FILE, DISCOVERY_V1_HIDDEN_OUT_ENV } from "./extensions/discovery-v1.ts";
 import { buildTurns } from "./trajectory.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { AUTOTEST_FIXTURE_DIR } from "./corpus/autotest/workspace.ts";
@@ -504,6 +505,70 @@ function readToolOwnerRecord(agentDir: string): unknown | undefined {
   }
 }
 
+/**
+ * The host-evidenced hidden declarations from a discovery-v1 evidence record, or none.
+ *
+ * The record is what the host itself computed (`systemPromptOptions.hiddenTools` at
+ * `before_agent_start`, written by the discovery extension), never what the arm asserts: a
+ * missing or malformed record hides nothing, so the declared-tools check below fails closed.
+ */
+export function hiddenToolsFromEvidence(record: unknown): readonly string[] {
+  if (typeof record !== "object" || record === null || Array.isArray(record)) {
+    return [];
+  }
+  const hidden = (record as Record<string, unknown>)["hiddenTools"];
+  if (!Array.isArray(hidden)) {
+    return [];
+  }
+  return hidden.filter((name): name is string => typeof name === "string");
+}
+
+/** What the declared-tools check decided, on the list the model effectively receives. */
+export interface DeclaredToolsAssessment {
+  /** Transcript declarations minus the host-evidenced hidden set: what the request carries. */
+  readonly effective: readonly string[];
+  /** Arm tools (not expected hidden) the effective list does not declare. */
+  readonly missing: readonly string[];
+  /** Expected-hidden tools still present in the effective list. */
+  readonly wronglyDeclared: readonly string[];
+}
+
+/**
+ * Judges declared tools on the effective (request) list, as strictly as the transcript check
+ * judged the raw one.
+ *
+ * The host keeps a `hiddenDeclarations` name in the transcript's system message by contract
+ * (ADR-0012 \u00a74) and removes it only from the request, so the transcript list alone cannot
+ * distinguish "hidden from the model" from "declared to the model" -- the interface benchmark
+ * recorded exactly that instrument defect and moved its verification to request time. Here the
+ * subtraction is only the host-evidenced hidden set: a tool the arm hid but the host did not
+ * (no evidence, or evidence naming something else) stays in `effective` and still aborts.
+ */
+export function assessDeclaredTools(args: {
+  readonly declared: readonly string[];
+  readonly evidencedHidden: readonly string[];
+  readonly armTools: readonly string[];
+  readonly expectedHiddenTools?: readonly string[];
+}): DeclaredToolsAssessment {
+  const evidenced = new Set(args.evidencedHidden);
+  const effective = args.declared.filter((name) => !evidenced.has(name));
+  const hidden = new Set(args.expectedHiddenTools ?? []);
+  return {
+    effective,
+    missing: args.armTools.filter((tool) => !hidden.has(tool) && !effective.includes(tool)),
+    wronglyDeclared: [...hidden].filter((tool) => effective.includes(tool)),
+  };
+}
+
+/** The discovery hidden-declaration evidence the cell's agent directory holds, if it wrote any. */
+function readHiddenEvidence(agentDir: string): readonly string[] {
+  try {
+    return hiddenToolsFromEvidence(JSON.parse(readFileSync(join(agentDir, DISCOVERY_V1_HIDDEN_FILE), "utf8")) as unknown);
+  } catch {
+    return [];
+  }
+}
+
 async function runCell(
   cell: CellRun,
   options: PilotOptions,
@@ -553,6 +618,12 @@ async function runCell(
     // told where to write only for that arm.
     const ownershipRecord: Record<string, string> =
       arm.integration === undefined ? {} : { [TOOL_OWNER_OUT_ENV]: join(agentDir, TOOL_OWNER_FILE) };
+    // The discovery extension likewise records the host's hidden set only where the runner
+    // named the file; an arm without the discovery variant states no such path.
+    const discoveryHiddenRecord: Record<string, string> =
+      arm.cellEnv?.[DISCOVERY_V1_ENV] === undefined
+        ? {}
+        : { [DISCOVERY_V1_HIDDEN_OUT_ENV]: join(agentDir, DISCOVERY_V1_HIDDEN_FILE) };
     // The prompt window opens after preparation; its duration is added back into the wall time.
     const promptAtMs = deps.now();
     const child = deps.launch({
@@ -561,7 +632,7 @@ async function runCell(
       cwd: prepared.worktree,
       // An arm that states an environment gets it, merged over the runner's own. Only the
       // replacement arm states one, because registration is decided from the host's environment.
-      env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord },
+      env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord, ...discoveryHiddenRecord },
     });
 
     const firstBatch = options.firstBatch ?? options.plan.firstBatch === true;
@@ -649,9 +720,15 @@ async function runCell(
         const declared = declaredTools(records);
         if (declared !== undefined) {
           toolsChecked = true;
-          const hidden = new Set(arm.expectedHiddenTools ?? []);
-          const missing = arm.tools.filter((tool) => !hidden.has(tool) && !declared.includes(tool));
-          const wronglyDeclared = [...hidden].filter((tool) => declared.includes(tool));
+          // The transcript still declares hidden tools by host contract; judge the effective
+          // (request) list -- transcript minus the host-evidenced hidden set -- with the same
+          // strictness: unevidenced hiding aborts exactly as a declared carrier did before.
+          const { missing, wronglyDeclared } = assessDeclaredTools({
+            declared,
+            evidencedHidden: readHiddenEvidence(agentDir),
+            armTools: arm.tools,
+            expectedHiddenTools: arm.expectedHiddenTools,
+          });
           if (missing.length > 0 || wronglyDeclared.length > 0) {
             if (missing.length > 0) missingTools = missing;
             errors.push(

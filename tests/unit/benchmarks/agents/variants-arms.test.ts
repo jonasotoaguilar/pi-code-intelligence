@@ -26,6 +26,7 @@ import {
   SBSG_GUIDELINE,
   SEARCH_V1,
 } from "../../../../benchmarks/agents/variants/discovery-v1.ts";
+import { assessDeclaredTools, hiddenToolsFromEvidence } from "../../../../benchmarks/agents/runner.ts";
 import { BASH_PROMPT_GUIDELINES, BASH_PROMPT_SNIPPET } from "../../../../lib/pi/tools/bash.ts";
 import { EDIT_PROMPT_GUIDELINES, EDIT_PROMPT_SNIPPET } from "../../../../lib/pi/tools/edit.ts";
 import { READ_PROMPT_GUIDELINES, READ_PROMPT_SNIPPET } from "../../../../lib/pi/tools/read.ts";
@@ -218,6 +219,47 @@ test("L family text-only parts: LD description/snippet, LG drops guidelines, LP/
     const arm = armById(id);
     assert.equal((arm as { searchSchemaV1?: unknown }).searchSchemaV1, undefined, `${id} claims no SEARCH_V1 schema`);
   }
+});
+
+test("LD/LG/LP/LE: the carrier hook's own hiddenDeclarations remove it from the effective declared list", () => {
+  // The host contract (interface benchmark, ADR-0012 \u00a74): the carrier must stay allowlisted so
+  // its prepareLoadout hook runs, and the hook's hiddenDeclarations then remove it from every
+  // REQUEST while the transcript still lists it. The effective (model-facing) list is therefore
+  // the arm's allowlisted tools minus what the hook itself hides -- not minus what the arm
+  // asserts in expectedHiddenTools.
+  for (const id of ["LD", "LG", "LP", "LE"] as const) {
+    const arm = armById(id);
+    assert.ok(arm.tools.includes(DISCOVERY_V1_CARRIER_TOOL), `${id} allowlists the carrier so its hook is collected`);
+    const { tools } = loadExtension(arm);
+    const carrier = tools.get(DISCOVERY_V1_CARRIER_TOOL);
+    assert.ok(carrier?.prepareLoadout !== undefined, `${id} registers the description carrier`);
+    const changes = carrier.prepareLoadout({ declared: arm.tools.map((name) => ({ name, description: "" })) });
+    const hookHidden = new Set(changes?.hiddenDeclarations ?? []);
+    const effective = arm.tools.filter((name) => !hookHidden.has(name));
+    assert.equal(effective.includes(DISCOVERY_V1_CARRIER_TOOL), false, `${id} effective declared list has no carrier`);
+    assert.ok(effective.includes("search"), `${id} still declares search`);
+    assert.equal(changes?.descriptions?.["search"], SEARCH_V1.description, `${id} description override still applies`);
+    // The runner's declared-tools check stays strict over the effective list: a transcript that
+    // still lists the carrier passes only with host-evidenced hiding, and aborts without it.
+    const transcript = [...effective, DISCOVERY_V1_CARRIER_TOOL];
+    const evidenced = assessDeclaredTools({
+      declared: transcript,
+      evidencedHidden: hiddenToolsFromEvidence({ hiddenTools: [DISCOVERY_V1_CARRIER_TOOL] }),
+      armTools: arm.tools,
+      expectedHiddenTools: arm.expectedHiddenTools,
+    });
+    assert.deepEqual(evidenced.wronglyDeclared, [], `${id} host-evidenced hiding clears the transcript carrier`);
+    assert.deepEqual(evidenced.missing, [], `${id} nothing the arm declares is missing after hiding`);
+    const unevidenced = assessDeclaredTools({
+      declared: transcript,
+      evidencedHidden: hiddenToolsFromEvidence(undefined),
+      armTools: arm.tools,
+      expectedHiddenTools: arm.expectedHiddenTools,
+    });
+    assert.deepEqual(unevidenced.wronglyDeclared, [DISCOVERY_V1_CARRIER_TOOL], `${id} without host evidence the carrier still aborts`);
+  }
+  assert.deepEqual(hiddenToolsFromEvidence({ hiddenTools: "search" }), [], "malformed evidence hides nothing");
+  assert.deepEqual(hiddenToolsFromEvidence({}), [], "evidence without the field hides nothing");
 });
 
 test("L0S/L-family layers resolve search on, rewrite off, no replacements, cleanly", () => {
