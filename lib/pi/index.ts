@@ -287,7 +287,8 @@ function capturedStoreFor(state: SessionState): CapturedDiagnosticsStore {
  * symlink inside the workspace cannot smuggle git outside the authorized root. A target
  * that does not exist yet cannot be real-path checked — lexical containment already passed
  * and git answers honestly unavailable for it. Relative workdirs resolve against the
- * session cwd, never `process.cwd()`.
+ * session cwd, never `process.cwd()`; the activity service resolves once canonically
+ * and passes this guard (and the git runner) that same absolute path.
  */
 function activityWorkdirAllowed(state: SessionState, workdir: string): boolean {
   if (state.released === true || state.cwd === "") return false;
@@ -956,7 +957,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   const activityServiceFor = (state: SessionState): ActivityService => {
     state.activityService ??= createActivityService({
       runner: runnerFor(),
-      defaultWorkdir: state.cwd,
+      defaultWorkdir: resolve(state.cwd === "" ? "." : state.cwd),
       isWorkdirAllowed: (workdir) => activityWorkdirAllowed(state, workdir),
       ...(options.activityStructuredProvider === undefined ? {} : { structured: options.activityStructuredProvider }),
       ...(options.activityCutoff === undefined ? {} : { cutoff: options.activityCutoff }),

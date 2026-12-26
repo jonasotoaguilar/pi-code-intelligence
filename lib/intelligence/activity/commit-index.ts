@@ -280,6 +280,32 @@ async function runGit(
   return { ok: true, stdout: result.stdout, stderr: result.stderr };
 }
 
+/**
+ * Cheap freshness fingerprint for a workdir's history: current branch plus
+ * HEAD sha (`branch\0sha`, branch empty when detached). `undefined` when
+ * HEAD cannot be resolved (missing repo, unborn branch, git failure) so
+ * callers treat the index as unfresh and rebuild instead of serving a
+ * possibly stale or transiently-failed entry. Two bounded calls, no polling.
+ */
+export async function commitIndexFingerprint(
+  runner: CommandRunner,
+  workdir: string,
+  options: { readonly timeoutMs?: number; readonly maxOutputBytes?: number; readonly signal?: AbortSignal } = {},
+): Promise<string | undefined> {
+  const runOptions = {
+    timeoutMs: options.timeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS,
+    maxOutputBytes: options.maxOutputBytes ?? HARD_INDEX_MAX_OUTPUT_BYTES,
+    signal: options.signal,
+  };
+  const head = await runGit(runner, workdir, ["rev-parse", "--verify", "-q", "HEAD"], runOptions);
+  if (!head.ok) return undefined;
+  const sha = head.stdout.trim();
+  if (!HASH_RE.test(sha)) return undefined;
+  const branchRun = await runGit(runner, workdir, ["symbolic-ref", "-q", "--short", "HEAD"], runOptions);
+  const branch = branchRun.ok ? branchRun.stdout.trim() : "";
+  return `${branch}\x00${sha}`;
+}
+
 export async function buildCommitIndex(
   runner: CommandRunner,
   options: BuildCommitIndexOptions,
