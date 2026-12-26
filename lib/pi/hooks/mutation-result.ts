@@ -247,6 +247,14 @@ export async function refreshReadSnapshotFromDisk(
   cwd?: string,
 ): Promise<void> {
   const absolutePath = resolveSnapshotPath(path, cwd);
+  // F15: capture the generation this refresh started in; a clearAll() during the async
+  // read advances it, dropping the late record and sparing a newer snapshot from forget.
+  const generation = typeof snapshots.generation === "function" ? snapshots.generation() : undefined;
+  const forgetIfCurrent = (): void => {
+    if (generation === undefined || typeof snapshots.generation !== "function" || snapshots.generation() === generation) {
+      snapshots.forget(absolutePath);
+    }
+  };
   try {
     const handle = await fsOpen(absolutePath, "r");
     try {
@@ -255,18 +263,18 @@ export async function refreshReadSnapshotFromDisk(
       for await (const chunk of handle.createReadStream()) {
         total += chunk.byteLength;
         if (total > READ_SNAPSHOT_MAX_BYTES) {
-          snapshots.forget(absolutePath);
+          forgetIfCurrent();
           return;
         }
         chunks.push(Buffer.from(chunk));
       }
-      snapshots.record(absolutePath, Buffer.concat(chunks));
+      snapshots.record(absolutePath, Buffer.concat(chunks), undefined, generation);
     } finally {
       await handle.close();
     }
   } catch {
     try {
-      snapshots.forget(absolutePath);
+      forgetIfCurrent();
     } catch {
       // Best-effort bookkeeping only.
     }

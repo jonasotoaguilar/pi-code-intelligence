@@ -559,6 +559,10 @@ export async function applyRewriteFrozenPlan(
   options: RewriteApplyOptions = {},
 ): Promise<RewriteApplyResult> {
   const signal = options.signal;
+  // F15: capture the snapshot generation at operation start; a clearAll() while
+  // preflight/writes run advances it and the registry drops the late record below.
+  const snapshotGeneration =
+    typeof options.snapshots?.generation === "function" ? options.snapshots.generation() : undefined;
   throwIfAborted(signal);
   const plan = validateRewriteFrozenPlan(planInput as unknown);
   const canonicalRoot = await authorizedCanonicalRoot(authorization, plan);
@@ -622,7 +626,7 @@ export async function applyRewriteFrozenPlan(
         // Refresh only: record the exact bytes just written (over-cap forgets). A refresh
         // failure must never turn an edited file into a failed one.
         try {
-          options.snapshots?.record(item.absolutePath, newBytes);
+          options.snapshots?.record(item.absolutePath, newBytes, undefined, snapshotGeneration);
         } catch {
           // The write already succeeded; the snapshot is bookkeeping.
         }
