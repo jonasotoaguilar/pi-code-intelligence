@@ -1107,6 +1107,7 @@ const PRODUCT_SEARCH_HIDDEN: ArmDefinition = {
   features: { explore: false, recall: false, outputShaping: false },
   extensions: [PACKAGE_EXTENSION],
   tools: [...PRODUCT_SURFACE_TOOLS],
+  expectedHiddenTools: ["grep", "find", "ls"],
   backendTools: ["search"],
   integration: {
     mode: "replacement",

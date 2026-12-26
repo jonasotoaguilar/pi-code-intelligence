@@ -608,12 +608,16 @@ async function runCell(
         const declared = declaredTools(records);
         if (declared !== undefined) {
           toolsChecked = true;
-          const missing = arm.tools.filter((tool) => !declared.includes(tool));
-          if (missing.length > 0) {
-            missingTools = missing;
+          const hidden = new Set(arm.expectedHiddenTools ?? []);
+          const missing = arm.tools.filter((tool) => !hidden.has(tool) && !declared.includes(tool));
+          const wronglyDeclared = [...hidden].filter((tool) => declared.includes(tool));
+          if (missing.length > 0 || wronglyDeclared.length > 0) {
+            if (missing.length > 0) missingTools = missing;
             errors.push(
-              `the host did not declare ${missing.join(", ")} to the model; Pi ignores --tools ` +
-                "names that no extension registers, so this cell cannot measure the arm",
+              missing.length > 0
+                ? `the host did not declare ${missing.join(", ")} to the model; Pi ignores --tools ` +
+                    "names that no extension registers, so this cell cannot measure the arm"
+                : `the arm hid ${wronglyDeclared.join(", ")} but the host still declared them to the model`,
             );
             if (!settled) {
               child.send({ id: "abort-tools", type: "abort" });

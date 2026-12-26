@@ -201,6 +201,11 @@ export interface ArmDefinition {
   readonly extensions: readonly string[];
   /** Tool allowlist passed to `--tools`. */
   readonly tools: readonly string[];
+  /**
+   * Tool names the arm deliberately hides (T7 hidden same-name registrations). They may be
+   * passed to the host so hiding is exercised, but the host must not declare them to the model.
+   */
+  readonly expectedHiddenTools?: readonly string[];
   /** Tools whose calls reach a retrieval backend; used for the backend-call count. */
   readonly backendTools: readonly string[];
   readonly externalProvider?: ExternalToolProvider;
