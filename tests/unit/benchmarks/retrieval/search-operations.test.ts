@@ -60,6 +60,9 @@ test("gate-on serialized schema/description bytes are measured exactly", () => {
     gateOnSchemaBytes: 2447,
     gateOffDescriptionBytes: 1442,
     gateOnDescriptionBytes: 802,
+    // T6b outputSchema: gate-off ExploreResult 2720B; gate-on canonical v1 2697B.
+    gateOffOutputSchemaBytes: 2720,
+    gateOnOutputSchemaBytes: 2697,
   });
   assert.equal(
     SEARCH_OPERATION_SCHEMA_BYTES.gateOnSchemaBytes - SEARCH_OPERATION_SCHEMA_BYTES.gateOffSchemaBytes,

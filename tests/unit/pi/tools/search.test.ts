@@ -6,7 +6,12 @@ import { after, before, describe, test } from "node:test";
 
 import { Value } from "typebox/value";
 
-import { ExploreResultSchema, type ExploreResult } from "../../../../contracts/tools.ts";
+import {
+  ExploreResultSchema,
+  SearchOperationsResultSchema,
+  type ExploreResult,
+  type SearchOperationsResult,
+} from "../../../../contracts/tools.ts";
 import {
   SEARCH_MAX_LIMIT,
   SEARCH_OPERATIONS_TOOL_DESCRIPTION,
@@ -2546,10 +2551,11 @@ describe("searchOperations gate (T5 base)", () => {
     assert.equal(out["isError"], undefined, textOf(out));
     assert.equal((out["details"] as Details).mode, "tests");
     assert.ok(textual.searches.length > 0, "tests relation must reach textual search for call sites");
-    const structured = out["structuredContent"] as ExploreResult;
-    const testItems = structured.groups.find((g) => g.group === "test")?.items ?? [];
-    assert.ok(testItems.some((i) => i.relativePath === "tests/refreshSession.test.ts" && i.startLine <= 4 && 4 <= i.endLine), JSON.stringify(testItems));
-    assert.ok(testItems.some((i) => !(i.startLine === 1 && i.endLine === 1)), "call-site evidence present, not only the line-1 import");
+    const structured = out["structuredContent"] as SearchOperationsResult;
+    assert.equal(Value.Check(SearchOperationsResultSchema, structured), true, JSON.stringify(structured));
+    const testBlocks = structured.blocks.filter((b) => b.path === "tests/refreshSession.test.ts");
+    assert.ok(testBlocks.some((b) => b.range !== undefined && b.range.startLine <= 4 && 4 <= b.range.endLine), JSON.stringify(testBlocks));
+    assert.ok(testBlocks.some((b) => b.range === undefined || !(b.range.startLine === 1 && b.range.endLine === 1)), "call-site evidence present, not only the line-1 import");
     // Query-first parity: the equivalent natural-language question reaches the same call site.
     const queryFirst = createSearchTool(deps()) as unknown as Registered;
     const qf = await queryFirst.execute("qf-tests", { query: "which tests cover refreshSession?" }, undefined, undefined, toolContext(fixture.root));
@@ -2827,5 +2833,140 @@ describe("searchOperations multi-query (T6a consolidation)", () => {
     const gateOffWrite = await off.execute("t6a-gateoff", { queries: [{ type: "text", pattern: "x" }, { type: "glob", pattern: "y" }] }, undefined, undefined, toolContext(fixture.root));
     assert.equal(gateOffWrite["isError"], true);
     assert.match(textOf(gateOffWrite), /"query" is required/);
+  });
+});
+
+describe("searchOperations canonical structured result (T6b)", () => {
+  const opsResult = (out: Record<string, unknown>): SearchOperationsResult => {
+    const structured = out["structuredContent"] as SearchOperationsResult;
+    assert.equal(Value.Check(SearchOperationsResultSchema, structured), true, JSON.stringify(structured));
+    return structured;
+  };
+
+  test("single text/glob/directory/symbol emit the canonical object; direct text/details unchanged", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    await fixture.write("opsb6/hit.txt", "t6needle here\nsecond t6needle\n");
+    await fixture.write("opsb6/other.md", "plain\n");
+    const structural = fakeStructural({
+      search: (q) => evidenceResult(q.term === "refreshSession" ? [refreshDefinition()] : []),
+    });
+    const tool = createSearchTool(deps({ structural, textual: createRipgrepProvider() as never, searchOperations: true })) as unknown as Registered;
+
+    const text = await tool.execute("t6b-text", { queries: [{ type: "text", pattern: "t6needle" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(text["isError"], undefined, textOf(text));
+    assert.match(textOf(text), /mode=text/);
+    assert.equal((text["details"] as Details).mode, "text");
+    const textR = opsResult(text);
+    assert.equal(textR.schemaVersion, "search-operations.v1");
+    assert.equal(textR.outcome, "found");
+    assert.equal(textR.queries[0]?.type, "text");
+    assert.equal(textR.queries[0]?.queryId, "Q1");
+    assert.ok((textR.queries[0]?.found ?? 0) >= 1);
+    assert.equal(textR.queries[0]?.delivered, textR.queries[0]?.found);
+    assert.ok(textR.queries[0]?.coverage !== undefined);
+    assert.ok(textR.blocks.some((b) => b.path === "opsb6/hit.txt" && b.range?.startLine === 1 && b.lines.some((l) => l.includes("t6needle"))));
+
+    const glob = await tool.execute("t6b-glob", { queries: [{ type: "glob", pattern: "opsb6/*.txt" }] }, undefined, undefined, toolContext(fixture.root));
+    const globR = opsResult(glob);
+    assert.equal(globR.outcome, "found");
+    assert.ok(globR.blocks.length >= 1);
+    assert.ok(globR.blocks.every((b) => !("range" in b) || b.range === undefined), "glob blocks carry no fabricated range");
+    assert.ok(globR.blocks.some((b) => b.path === "opsb6/hit.txt"));
+
+    const dir = await tool.execute("t6b-dir", { queries: [{ type: "directory", path: "opsb6" }] }, undefined, undefined, toolContext(fixture.root));
+    const dirR = opsResult(dir);
+    assert.ok(dirR.blocks.every((b) => b.range === undefined), "directory blocks carry no fabricated range");
+    assert.ok(dirR.blocks.some((b) => b.path === "opsb6/other.md"));
+
+    const sym = await tool.execute("t6b-sym", { queries: [{ type: "symbol", name: "refreshSession" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(sym), /mode=symbol/);
+    const symR = opsResult(sym);
+    assert.equal(symR.queries[0]?.type, "symbol");
+    assert.ok(symR.blocks.some((b) => b.path === "src/session.ts" && b.range !== undefined && b.symbols.includes("refreshSession")));
+    assert.ok(symR.blocks.some((b) => b.provenance.some((p) => p.provider.length > 0 && p.operation.length > 0)), "structural provenance carried");
+  });
+
+  test("multi: attribution, found vs delivered, per-query outcome/coverage, no fake path ranges", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    await fixture.write("opsb6m/a.txt", "multi needle one\nmulti needle two\n");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never, searchOperations: true })) as unknown as Registered;
+    const out = await tool.execute("t6b-multi", {
+      queries: [
+        { type: "text", pattern: "multi needle" },
+        { type: "glob", pattern: "opsb6m/*.txt" },
+        { type: "text", pattern: "nomatchneedle" },
+      ],
+    }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], undefined, textOf(out));
+    const r = opsResult(out);
+    assert.deepEqual(r.queries.map((q) => q.queryId), ["Q1", "Q2", "Q3"]);
+    assert.deepEqual(r.queries.map((q) => q.type), ["text", "glob", "text"]);
+    assert.equal(r.queries[0]?.outcome === "found" || r.queries[0]?.outcome === "partial", true, JSON.stringify(r.queries[0]));
+    assert.equal(r.queries[2]?.outcome, "empty");
+    assert.equal(r.queries[2]?.found, 0);
+    for (const q of r.queries) {
+      assert.ok(q.coverage !== undefined && Array.isArray(q.coverage.limits));
+      assert.ok(q.delivered <= q.found, JSON.stringify(q));
+    }
+    assert.ok(r.blocks.some((b) => b.queryIds.includes("Q1") && b.range !== undefined));
+    assert.ok(r.blocks.some((b) => b.queryIds.includes("Q2") && b.range === undefined), "glob block has no fabricated range");
+    assert.ok(r.coverage.deadlineMs >= 1);
+  });
+
+  test("gate-off/default query-first is unchanged: ExploreResult for structural, no structured for text", async () => {
+    const off = createSearchTool(deps()) as unknown as Registered;
+    const sym = await off.execute("t6b-off-sym", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    const structured = sym["structuredContent"] as ExploreResult;
+    assert.equal(Value.Check(ExploreResultSchema, structured), true);
+    assert.ok(Array.isArray(structured.groups));
+    assert.equal((structured as unknown as Record<string, unknown>)["schemaVersion"], undefined);
+    const text = await off.execute("t6b-off-text", { query: '"application/json"' }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(text["structuredContent"], undefined, "gate-off text route keeps no structuredContent");
+  });
+
+  test("error/denial semantics under the gate are explicit: lane objects, validation stays text-only", async () => {
+    const structural = fakeStructural();
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool(deps({ structural, textual, searchOperations: true })) as unknown as Registered;
+    // Scope denial (single): canonical denied object, isError kept direct, no provider reached.
+    const denied = await tool.execute("t6b-deny", { queries: [{ type: "text", pattern: "x" }], scope: "../outside" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(denied["isError"], true);
+    const deniedR = opsResult(denied);
+    assert.equal(deniedR.outcome, "denied");
+    assert.equal(deniedR.queries[0]?.outcome, "denied");
+    assert.equal(structural.searches.length + structural.relations.length, 0);
+    assert.equal(textual.searches.length, 0);
+    // Validation refusal: text-only (rejects in Code Mode), exactly as gate-off validation.
+    const invalid = await tool.execute("t6b-invalid", { queries: [{ type: "text" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(invalid["isError"], true);
+    assert.match(textOf(invalid), /pattern.*required/);
+    assert.equal(invalid["structuredContent"], undefined, "pre-routing validation carries no canonical object");
+    // Multi isolated lane error: Q1 error object beside Q2 evidence; call not isError.
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    await fixture.write("opsb6e/good.txt", "lane good needle\n");
+    const tool2 = createSearchTool(deps({ textual: createRipgrepProvider() as never, searchOperations: true })) as unknown as Registered;
+    const multi = await tool2.execute("t6b-lane-err", {
+      queries: [
+        { type: "text", pattern: "(unclosed", regex: true },
+        { type: "text", pattern: "lane good needle" },
+      ],
+    }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(multi["isError"], undefined, textOf(multi));
+    const multiR = opsResult(multi);
+    assert.equal(multiR.queries[0]?.outcome, "error");
+    assert.ok((multiR.queries[0]?.message ?? "").length > 0);
+    assert.equal(multiR.queries[1]?.found, 1);
+    assert.equal(multiR.queries[1]?.delivered, 1);
+  });
+
+  test("declared outputSchema switches with the gate; root stays a flat object", () => {
+    const on = createSearchTool(deps({ searchOperations: true })) as unknown as Registered & { outputSchema?: unknown };
+    const off = createSearchTool(deps()) as unknown as Registered & { outputSchema?: unknown };
+    assert.equal(JSON.stringify(on.outputSchema), JSON.stringify(SearchOperationsResultSchema));
+    assert.equal(JSON.stringify(off.outputSchema), JSON.stringify(ExploreResultSchema));
+    const root = on.outputSchema as Record<string, unknown>;
+    assert.equal(root["type"], "object");
+    assert.equal(root["additionalProperties"], false);
+    for (const kw of ["oneOf", "anyOf", "allOf"]) assert.equal(kw in root, false, kw);
   });
 });

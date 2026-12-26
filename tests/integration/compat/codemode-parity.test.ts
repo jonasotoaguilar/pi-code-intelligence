@@ -431,6 +431,62 @@ for (const name of ["search", "read", "edit"]) {
     assert.ok(caseLine(7).startsWith("rejected>>>"), `provider case: ${caseLine(7)}`);
   });
 
+  test("gate-on codemode search receives the canonical object for text/glob/directory/symbol/multi (T6b)", async (t) => {
+    const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;
+    if (pinned === undefined) {
+      t.skip("the pinned Pi bundle cannot run: gate-on codemode search case skipped");
+      return;
+    }
+    const OPS_SCRIPT = `
+const fmt = (entry) => entry.status !== "fulfilled"
+  ? "rejected>>>" + String(entry.reason?.message ?? entry.reason).slice(0, 80)
+  : "fulfilled>>>" + typeof entry.value + ">>>" + (entry.value?.schemaVersion ?? "-") + ">>>" + (entry.value?.outcome ?? "-")
+    + ">>>" + (entry.value?.queries?.length ?? "-") + ">>>" + (entry.value?.blocks?.length ?? "-")
+    + ">>>" + (entry.value?.blocks?.[0]?.range ? "range" : "norange") + ">>>" + (entry.value?.blocks?.[0]?.path ?? "-")
+    + ">>>Q:" + (entry.value?.queries ?? []).map((q) => q.queryId + ":" + q.outcome + ":" + q.found + "/" + q.delivered).join(",");
+const settled = await Promise.allSettled([
+  tools.search({ queries: [{ type: "text", pattern: "alphaSymbol" }] }),
+  tools.search({ queries: [{ type: "glob", pattern: "src/*.ts" }] }),
+  tools.search({ queries: [{ type: "directory", path: "src" }] }),
+  tools.search({ queries: [{ type: "symbol", name: "alphaSymbol" }] }),
+  tools.search({ queries: [{ type: "text", pattern: "alphaSymbol" }, { type: "glob", pattern: "src/*.ts" }] }),
+  tools.search({ queries: [{ type: "text" }] }),
+  tools.search({ queries: [{ type: "text", pattern: "(unclosed", regex: true }] }),
+]);
+text("OPCASES>>>\\n" + settled.map(fmt).join("\\n"));
+const glob = settled[1]?.status === "fulfilled" ? settled[1].value : undefined;
+text("OPPATHS>>>" + JSON.stringify(glob?.blocks?.map((b) => b.path) ?? []));
+`;
+    const run = await runCase({
+      label: "codemode-search-ops",
+      config: { ...REPLACEMENTS, features: { searchOperations: true } },
+      plan: { steps: [{ calls: [{ tool: "codemode", args: { code: OPS_SCRIPT }, callId: "script" }] }], finalText: "codemode search ops complete" },
+      tools: "read,grep,edit,search,codemode",
+      binary: pinned,
+    });
+    assertStarted(run);
+    const result = text(resultOf(run, "probe-script"));
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+    const lines = result.split("\n").filter((line) => line.startsWith("fulfilled>>>") || line.startsWith("rejected>>>"));
+    assert.equal(lines.length, 7, `expected 7 settled lines:\n${result}`);
+    // text/glob/directory/symbol single: fulfilled canonical objects, never strings.
+    for (const i of [0, 1, 2, 3]) assert.ok(lines[i]?.startsWith("fulfilled>>>object>>>search-operations.v1>>>"), `case ${i}: ${lines[i]}`);
+    assert.ok(lines[0]?.includes(">>>range>>>"), `text block carries its range: ${lines[0]}`);
+    assert.ok(lines[1]?.includes(">>>norange>>>"), `glob block has no fabricated range: ${lines[1]}`);
+    assert.ok(lines[2]?.includes(">>>norange>>>"), `directory block has no fabricated range: ${lines[2]}`);
+    // multi: two attributed queries in one fulfilled object.
+    assert.ok(lines[4]?.startsWith("fulfilled>>>object>>>search-operations.v1>>>"), `multi case: ${lines[4]}`);
+    assert.ok(lines[4]?.includes(">>>2>>>"), `multi carries 2 queries: ${lines[4]}`);
+    assert.match(lines[4] ?? "", /Q1:(found|partial|empty):\d+\/\d+,Q2:(found|partial|empty):\d+\/\d+/);
+    // Pre-routing validation still REJECTS (no structuredContent); a lane error under the
+    // gate FULFILLS with its error object — the pinned T6b decision, distinct from both.
+    assert.ok(lines[5]?.startsWith("rejected>>>"), `validation case: ${lines[5]}`);
+    assert.ok(lines[6]?.startsWith("fulfilled>>>object>>>search-operations.v1>>>error>>>"), `lane-error case: ${lines[6]}`);
+    // The script itself processed evidence fields out of the received object.
+    assert.match(result, /OPPATHS>>>.*src\/alpha\.ts/, result);
+  });
+
   test("direct search calls retain text/details and structured presence without schema rejection (G1/T4)", async (t) => {
     const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
     const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;

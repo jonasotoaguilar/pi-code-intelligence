@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 
 import type { StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
-import type { ExploreResult } from "../../contracts/tools.ts";
+import type { ExploreResult, SearchOperationsResult } from "../../contracts/tools.ts";
 import {
   SEARCH_OPERATIONS_TOOL_DESCRIPTION,
   SEARCH_TOOL_DESCRIPTION,
@@ -87,6 +87,7 @@ const stubTextual: TextSearchProvider = {
 interface MinimalTool {
   readonly description: string;
   readonly parameters: unknown;
+  readonly outputSchema?: unknown;
   execute: (
     id: string,
     params: Record<string, unknown>,
@@ -121,6 +122,9 @@ export const SEARCH_OPERATION_SCHEMA_BYTES = {
   gateOnSchemaBytes: schemaBytes(true).schema,
   gateOffDescriptionBytes: utf8(SEARCH_TOOL_DESCRIPTION),
   gateOnDescriptionBytes: utf8(SEARCH_OPERATIONS_TOOL_DESCRIPTION),
+  // T6b: declared outputSchema bytes — gate-off ExploreResult vs gate-on canonical v1.
+  gateOffOutputSchemaBytes: utf8(JSON.stringify((gateTool("", countingStructural({ calls: 0 }), stubTextual, false) as MinimalTool).outputSchema ?? {})),
+  gateOnOutputSchemaBytes: utf8(JSON.stringify((gateTool("", countingStructural({ calls: 0 }), stubTextual, true) as MinimalTool).outputSchema ?? {})),
 } as const;
 // Keep the round-trip honest: the exported constants must describe the same schemas.
 void SearchInputSchema;
@@ -142,6 +146,22 @@ function structuredItems(result: ExploreResult): RetrievedItem[] {
     }
   }
   return items;
+}
+
+/**
+ * Canonical T6b blocks: ranged blocks score at their producer range; path-only blocks
+ * (glob/directory/files/counts) score at line 1 — the same convention the rendered-lines
+ * fallback below always used for path routes, never claimed as a real line.
+ */
+function canonicalItems(result: SearchOperationsResult): RetrievedItem[] {
+  return result.blocks.map((block, index) => ({
+    file: block.path,
+    startLine: block.range?.startLine ?? 1,
+    endLine: block.range?.endLine ?? 1,
+    ...(block.symbols.length > 0 ? { symbol: block.symbols[0] } : {}),
+    cost: estimateTokens(block.lines.join("\n") || block.path),
+    step: index,
+  }));
 }
 
 /** Parse a text/path route's rendered lines back to locations (the model-visible evidence). */
@@ -177,8 +197,12 @@ async function executeOp(
   const text = ((out["content"] as Array<{ text?: unknown }> | undefined) ?? [])
     .map((block) => (typeof block.text === "string" ? block.text : "")).join("");
   const mode = (out["details"] as { mode?: string } | undefined)?.mode;
-  const structured = out["structuredContent"] as ExploreResult | undefined;
-  const items = structured?.groups !== undefined ? structuredItems(structured) : renderedItems(text, mode);
+  const structured = out["structuredContent"] as ExploreResult | SearchOperationsResult | undefined;
+  const items = structured !== undefined && "blocks" in structured
+    ? canonicalItems(structured)
+    : structured?.groups !== undefined
+      ? structuredItems(structured as ExploreResult)
+      : renderedItems(text, mode);
   return {
     mode,
     isError: out["isError"] === true,
