@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { ConfigLayer } from "../../contracts/config.ts";
 import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
 import { WORKFLOW_ENV } from "./extensions/workflow-playbook.ts";
+import { DISCOVERY_V1_CARRIER_TOOL, DISCOVERY_V1_ENV } from "./extensions/discovery-v1.ts";
 import { TOOL_OWNER_RECORDER } from "./ownership.ts";
 import type { ArmDefinition, ArmFeatures, ArmId, ContextGateKey } from "./types.ts";
 
@@ -71,6 +72,7 @@ const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discov
 const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
 const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
 const CODEMODE_GUIDANCE_EXTENSION = "benchmarks/agents/extensions/codemode-guidance.ts";
+const DISCOVERY_V1_EXTENSION = "benchmarks/agents/extensions/discovery-v1.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -1209,6 +1211,161 @@ const CODE_ONLY_GUIDANCE: ArmDefinition = {
 
 export const CODEMODE_GUIDANCE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_CODEMODE_GUIDANCE, CODE_ONLY_GUIDANCE];
 
+/* -------------------------------------------------------------------------- */
+/* Discovery-v1 textual arms (T25, S64/S66-C0): selectable only, never default */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The textual/structural discovery-v1 arms, registered from the literal catalogue in
+ * `variants/discovery-v1.ts` through the benchmark-only `discovery-v1.ts` extension (see its
+ * header for why that seam and no config knob). Separate list: never in `ARMS`, never in a
+ * default plan, selectable only on `workflow`/`tooling`/`arch`/`hard`. Product defaults are
+ * untouched — injecting these arms changes no shipped layer.
+ *
+ * Pending, deliberately unregistered: L1S (SEARCH_V1 schema + public limit 40 + caller route
+ * cannot be expressed by the text seams — the real search factory is not parameterised for a
+ * reduced schema), LN (tool rename) and LR/LPR (compact renderer), I/IL (inspect_files tool)
+ * and G0-G2 (native-grep observation/enrichment). Catalogue D is also unregistered: its id is
+ * already the recorded gate arm in `ARMS`, so DR/DE isolate its two guides instead.
+ */
+function discoveryArm(
+  base: ArmDefinition,
+  id: ArmDefinition["id"],
+  label: string,
+  summary: string,
+  extra: Partial<ArmDefinition> = {},
+): ArmDefinition {
+  return {
+    ...base,
+    id,
+    label,
+    summary,
+    // The variant travels in the cell env the extension reads; the quiet-tools switch rides
+    // along exactly on the arms whose base already sets it.
+    cellEnv: { ...(base.cellEnv ?? {}), [DISCOVERY_V1_ENV]: id },
+    ...extra,
+  };
+}
+
+const DISCOVERY_SP: ArmDefinition = discoveryArm(
+  PRODUCT_SEARCH,
+  "SP",
+  "discovery-sp",
+  "Arm S with SEARCH_PROMPT_GUIDELINES replaced by the single P guideline; the rest of S unchanged.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+
+// L0S: native A catalog/handlers plus the current S search; no rewrite, no replacements. Its
+// layer branch below pins exactly that (search ships on, rewrite off, additive, no replacements).
+const DISCOVERY_L0S_BASE: ArmDefinition = {
+  id: "L0S",
+  label: "discovery-l0s",
+  summary:
+    "Native A catalogue and handlers plus the current S search; no rewrite and no replacements.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+};
+
+// LD onward: the hidden carrier must be allowlisted for its prepareLoadout hook to be collected,
+// and hidden so the visible tool list stays L0S's. `expectedHiddenTools` is the runner's check.
+const DISCOVERY_LDS_TOOLS: readonly string[] = [...DISCOVERY_L0S_BASE.tools, DISCOVERY_V1_CARRIER_TOOL];
+const DISCOVERY_LD: ArmDefinition = discoveryArm(DISCOVERY_L0S_BASE, "LD", "discovery-ld",
+  "L0S changing only the search description and snippet to SEARCH_V1.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION], tools: DISCOVERY_LDS_TOOLS, expectedHiddenTools: [DISCOVERY_V1_CARRIER_TOOL] });
+const DISCOVERY_LG: ArmDefinition = discoveryArm(DISCOVERY_LD, "LG", "discovery-lg",
+  "LD without search prompt guidelines.");
+const DISCOVERY_LP: ArmDefinition = discoveryArm(DISCOVERY_LD, "LP", "discovery-lp",
+  "Text-only LP (L1S's schema/limit step is pending): LD text with P as the only search guideline.");
+const DISCOVERY_LE: ArmDefinition = discoveryArm(DISCOVERY_LD, "LE", "discovery-le",
+  "Text-only LE (L1S's schema/limit step is pending): LD text with the LE alternative guideline as the only search guideline.");
+const DISCOVERY_LP2: ArmDefinition = discoveryArm(DISCOVERY_LD, "LP2", "discovery-lp2",
+  "Text-only LP2: LP with only the first sentence of P replaced; no new triggers.");
+
+const DISCOVERY_CM: ArmDefinition = discoveryArm(
+  CODE_ONLY,
+  "CM",
+  "discovery-cm",
+  "CO with the CM codemode guidance section instead of COG's; the COG extension is not loaded.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+
+// RE base for the D guides: SMIN's minimal surface but with read+edit replacements and native
+// bash (its layer branch below pins replaceTools [read, edit]).
+const DISCOVERY_RE_BASE: ArmDefinition = {
+  id: "RE",
+  label: "discovery-re",
+  summary: "SMIN with replaceTools [read, edit] and native bash.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["read", "edit"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+const DISCOVERY_RE: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "RE", "discovery-re",
+  "SMIN with replaceTools [read, edit] and native bash; shipped read/edit guidelines.");
+const DISCOVERY_DR: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "DR", "discovery-dr",
+  "RE applying only the D read guide.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] });
+const DISCOVERY_DE: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "DE", "discovery-de",
+  "RE applying only the D edit guide.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] });
+
+const DISCOVERY_DG: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "DG", "discovery-dg",
+  "RE applying both D guides; catalogue id D is occupied by the historical explore arm, so the combined guide arm is DG.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] });
+
+const DISCOVERY_SEDG: ArmDefinition = discoveryArm(
+  REPLACEMENT_ABLATION_EDIT,
+  "SEDG",
+  "discovery-sedg",
+  "SED (edit-only replacement base) applying the DE edit guide text.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+const DISCOVERY_SBSG: ArmDefinition = discoveryArm(
+  REPLACEMENT_ABLATION_BASH,
+  "SBSG",
+  "discovery-sbsg",
+  "SBS (bash-only replacement base) with the bash guidelines replaced by the single SBSG guide.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+
+// E0: A's exact services/tool list/layer, plus only the discovery extension loaded (a no-op for
+// this variant: no tool, no text), isolating the cost of loading that extension.
+const DISCOVERY_E0: ArmDefinition = {
+  id: "E0",
+  label: "discovery-e0",
+  summary:
+    "Same services and tools as A with zero extra tools, loading only the discovery extension; " +
+    "the effective profile must equal A's byte for byte.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [DISCOVERY_V1_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  cellEnv: { [DISCOVERY_V1_ENV]: "E0" },
+};
+
+/** The discovery-v1 arms, selectable on `workflow`/`tooling`/`arch`/`hard`; never a default plan. */
+export const DISCOVERY_V1_ARMS: readonly ArmDefinition[] = [
+  DISCOVERY_SP,
+  DISCOVERY_L0S_BASE,
+  DISCOVERY_LD,
+  DISCOVERY_LG,
+  DISCOVERY_LP,
+  DISCOVERY_LE,
+  DISCOVERY_LP2,
+  DISCOVERY_CM,
+  DISCOVERY_RE,
+  DISCOVERY_DR,
+  DISCOVERY_DE,
+  DISCOVERY_DG,
+  DISCOVERY_SEDG,
+  DISCOVERY_SBSG,
+  DISCOVERY_E0,
+];
+
 /**
  * Bench-only typed-search-operations arm (roadmap T5): stock S surface plus only
  * `features.searchOperations` on, through the same context-gate layer as the gate matrix.
@@ -1333,6 +1490,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...HIDE_TOOLS_ARMS,
     ...SURFACE_VARIANT_ARMS,
     ...REPLACEMENT_ABLATION_ARMS,
+    ...DISCOVERY_V1_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     VANILLA_CODEMODE,
@@ -1357,6 +1515,25 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // Ablation arms: vanilla Pi plus one replacement. The layer pins search/rewrite off (both
   // ship on) and exactly that one replacement, so the resolved config differs from the shipped
   // defaults only by those three keys; every other arm's layer stays byte-identical.
+  // Discovery L family: the current S search on (shipped default), rewrite off, native A
+  // handlers and no replacements; only these keys are written.
+  if (["L0S", "LD", "LG", "LP", "LE", "LP2"].includes(arm.id)) {
+    return { features: { rewrite: false }, integration: { mode: "additive", replaceTools: [] } };
+  }
+  // Discovery RE family: SMIN's minimal surface with read+edit replacements and native bash.
+  if (["RE", "DR", "DE"].includes(arm.id)) {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "replacement", replaceTools: ["read", "edit"] },
+    };
+  }
+  // SEDG/SBSG keep their ablation base's exact layer; only the bench text extension differs.
+  if (arm.id === DISCOVERY_SEDG.id || arm.id === DISCOVERY_SBSG.id) {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "replacement", replaceTools: [...(arm.integration?.replaceTools ?? [])] },
+    };
+  }
   if (REPLACEMENT_ABLATION_ARMS.some((candidate) => candidate.id === arm.id)) {
     return {
       features: { search: false, rewrite: false },
@@ -1423,6 +1600,8 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     arm.id === CODE_ONLY.id ||
     arm.id === PRODUCT_SEARCH_CODEMODE_GUIDANCE.id ||
     arm.id === CODE_ONLY_GUIDANCE.id ||
+    arm.id === DISCOVERY_SP.id ||
+    arm.id === DISCOVERY_CM.id ||
     SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
   )
     return {};

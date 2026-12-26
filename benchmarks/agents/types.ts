@@ -88,7 +88,23 @@ export type ArmId =
   | "SMIN"
   | "SRD"
   | "SED"
-  | "SBS";
+  | "SBS"
+  // Discovery-v1 textual arms (T25); catalogue D stays unregistered, its id is the gate arm above.
+  | "SP"
+  | "DG"
+  | "L0S"
+  | "LD"
+  | "LG"
+  | "LP"
+  | "LE"
+  | "LP2"
+  | "CM"
+  | "RE"
+  | "DR"
+  | "DE"
+  | "SEDG"
+  | "SBSG"
+  | "E0";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.

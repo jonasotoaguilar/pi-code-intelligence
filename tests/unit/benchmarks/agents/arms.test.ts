@@ -11,6 +11,7 @@ import {
   ARMS,
   CODEGRAPH_EXTENSION_ENV,
   CONVENTIONAL_CODEGRAPH_TOOLS,
+  DISCOVERY_V1_ARMS,
   K_ARMS,
   PROMPT_ARMS,
   REPLACEMENT_ABLATION_ARMS,
@@ -584,4 +585,31 @@ test("the new arms write only their own layer differences and resolve cleanly", 
     assert.equal(resolved.config.features.explore, arm.features.explore, `${arm.id} explore`);
     assert.equal(resolved.config.prompts.enabled, false, `${arm.id} leaves the shipped prompt layer off`);
   }
+});
+
+test("the discovery-v1 arms are selectable only, resolve cleanly, and never enter a default plan", () => {
+  assert.deepEqual(
+    DISCOVERY_V1_ARMS.map((arm) => arm.id),
+    ["SP", "L0S", "LD", "LG", "LP", "LE", "LP2", "CM", "RE", "DR", "DE", "DG", "SEDG", "SBSG", "E0"],
+  );
+  for (const arm of DISCOVERY_V1_ARMS) {
+    assert.equal(armById(arm.id), arm, `${arm.id} resolves by its own id`);
+    assert.equal(ARMS.some((candidate) => candidate.id === arm.id), false, `${arm.id} never enters the gate screen`);
+    assert.equal(new Set(arm.tools).size, arm.tools.length, `${arm.id} declares no duplicate tool`);
+    const resolved = resolveConfig({ global: featureLayerForArm(arm), projectTrusted: false });
+    assert.equal(resolved.diagnostics.length, 0, `${arm.id}: ${JSON.stringify(resolved.diagnostics)}`);
+    assert.equal(resolved.config.prompts.enabled, false, `${arm.id} leaves the shipped prompt layer off`);
+    for (const suiteName of ["workflow", "tooling", "arch", "hard"] as const) {
+      const suite = SUITES[suiteName];
+      assert.equal(suite.arms.some((candidate) => candidate.id === arm.id), false, `${arm.id} is in no ${suiteName} default plan`);
+      assert.ok(suite.selectableArms?.some((candidate) => candidate.id === arm.id), `${arm.id} is selectable on ${suiteName}`);
+    }
+    assert.equal(SUITES.agents.selectableArms?.some((candidate) => candidate.id === arm.id) ?? false, false, `${arm.id} is not selectable on agents`);
+  }
+  // SP and CM keep their base arm's exact layer; SEDG/SBSG keep their ablation base's layer.
+  assert.deepEqual(featureLayerForArm(armById("SP")), featureLayerForArm(armById("S")));
+  assert.deepEqual(featureLayerForArm(armById("CM")), featureLayerForArm(armById("CO")));
+  assert.deepEqual(featureLayerForArm(armById("SEDG")), featureLayerForArm(armById("SED")));
+  assert.deepEqual(featureLayerForArm(armById("SBSG")), featureLayerForArm(armById("SBS")));
+  assert.deepEqual(featureLayerForArm(armById("E0")), featureLayerForArm(armById("A")));
 });

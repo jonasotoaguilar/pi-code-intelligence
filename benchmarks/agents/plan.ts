@@ -13,6 +13,7 @@ import {
   AUTOTEST_POLICY_ARMS,
   CODE_MODE_ARMS,
   CODEMODE_GUIDANCE_ARMS,
+  DISCOVERY_V1_ARMS,
   SEARCH_OPERATIONS_ARMS,
   HIDE_TOOLS_ARMS,
   K_ARM_REFUSALS,
@@ -474,6 +475,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...HIDE_TOOLS_ARMS,
       ...SURFACE_VARIANT_ARMS,
       ...REPLACEMENT_ABLATION_ARMS,
+      ...DISCOVERY_V1_ARMS,
     ],
   },
   hard: {
@@ -481,7 +483,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Hard pilot plan (vulnerability and refactor tasks)",
     tasks: HARD_TASKS,
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS],
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS, ...DISCOVERY_V1_ARMS],
   },
   autotest: {
     name: "autotest",
@@ -508,7 +510,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     arms: [armById("A"), armById("S")],
     // S20 baseline aliases A-CM/BV are selectable here without changing the default A/S plan.
     // changing the default A/S plan.
-    selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS],
+    selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS, ...DISCOVERY_V1_ARMS],
   },
   tooling: {
     name: "tooling",
@@ -530,6 +532,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...HIDE_TOOLS_ARMS,
       ...SURFACE_VARIANT_ARMS,
       ...REPLACEMENT_ABLATION_ARMS,
+      ...DISCOVERY_V1_ARMS,
     ],
   },
 };
