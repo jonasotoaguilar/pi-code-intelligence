@@ -159,6 +159,55 @@ describe("the evidence registry", () => {
     assert.equal(registry.query(query({ path: "src/a.ts" })).length, 1);
   });
 
+  test("T8: minted evidenceIds are distinct for same bytes in two files, stable per range+hash, new on changed bytes", () => {
+    const registry = createEvidenceRegistry();
+    const first = registry.record(record({ path: "src/a.ts" }));
+    const second = registry.record(record({ path: "src/b.ts" }));
+    assert.equal(typeof first, "string");
+    assert.equal(typeof second, "string");
+    assert.notEqual(first, second, "same bytes in different files are distinct evidence");
+    assert.ok((first ?? "").length > 0 && !(first ?? "").includes("src/a.ts"), "opaque: no path in the id");
+    const again = registry.record(record({ path: "src/a.ts" }));
+    assert.equal(again, first, "re-recording identical range+hash keeps the stable id");
+    const changed = registry.record(record({ path: "src/a.ts", contentHash: OTHER_HASH }));
+    assert.notEqual(changed, first, "changed bytes at the same range mint a new id");
+    assert.equal(registry.byEvidenceId(first ?? ""), undefined, "the superseded id no longer resolves");
+    assert.equal(registry.byEvidenceId(changed ?? "")?.path, "src/a.ts");
+    assert.equal(registry.byEvidenceId(second ?? "")?.path, "src/b.ts");
+  });
+
+  test("T8: a caller-supplied evidenceId colliding with a live different record is rejected", () => {
+    const registry = createEvidenceRegistry();
+    assert.equal(registry.record(record({ evidenceId: "ev-fixed", path: "src/a.ts" })), "ev-fixed");
+    assert.equal(registry.record(record({ evidenceId: "ev-fixed", path: "src/b.ts" })), undefined, "collision rejected, not silently aliased");
+    assert.equal(registry.size(), 1);
+    assert.equal(registry.byEvidenceId("ev-fixed")?.path, "src/a.ts");
+  });
+
+  test("T8: containment helpers and findContaining use exact recorded ranges", () => {
+    const registry = createEvidenceRegistry();
+    registry.record(record({ startLine: 5, endLine: 9, toolCallId: "call-1" }));
+    const hits = registry.findContaining({ workspace: "/ws", path: "src/a.ts", sessionId: "s1", branchId: "leaf-1", startLine: 6, endLine: 8 });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0]?.toolCallId, "call-1", "source call provenance is carried");
+    assert.equal(registry.findContaining({ workspace: "/ws", path: "src/a.ts", sessionId: "s1", branchId: "leaf-1", startLine: 8, endLine: 12 }).length, 0);
+    assert.equal(registry.findContaining({ workspace: "/ws", path: "src/other.ts", sessionId: "s1", branchId: "leaf-1", startLine: 6, endLine: 8 }).length, 0, "path must match");
+  });
+
+  test("T8: clear, eviction and invalidatePath drop evidenceIds; the 512 cap holds", () => {
+    const registry = createEvidenceRegistry();
+    const id = registry.record(record()) ?? "";
+    assert.equal(registry.invalidatePath({ workspace: "/ws", path: "src/a.ts", sessionId: "s1", branchId: "leaf-1" }), 1);
+    assert.equal(registry.byEvidenceId(id), undefined);
+    const id2 = registry.record(record()) ?? "";
+    registry.clear({ sessionId: "s1" });
+    assert.equal(registry.byEvidenceId(id2), undefined, "scoped clear drops ids");
+    for (let index = 1; index <= EVIDENCE_MAX_ENTRIES + 1; index += 1) {
+      registry.record(record({ path: `src/f${String(index)}.ts` }));
+    }
+    assert.equal(registry.size(), EVIDENCE_MAX_ENTRIES, "bounded 512 cap preserved");
+  });
+
   test("handoff evidence reuses only when revision-matched and re-verified (hash-current)", () => {
     const registry = createEvidenceRegistry();
     registry.record(record({ freshnessClass: "handoff", sourceTool: "handoff", revision: "rev-1" }));

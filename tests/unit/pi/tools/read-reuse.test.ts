@@ -333,7 +333,7 @@ describe("context-reuse gate: read-to-read whole-block reuse (ADR-0016 C)", () =
       assert.equal(evidence.size(), 1, "the delivered window was recorded as evidence");
       const second = await read.execute("r2", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
       const lineCount = splitDeliveredLines(SESSION_SOURCE).length;
-      assert.equal(textOf(second), `[lines 1-${String(lineCount)}: unchanged since delivered by read]\n`);
+      assert.match(textOf(second), new RegExp(`^\\[lines 1-${String(lineCount)}: unchanged since delivered by read\\] \\[ev:[^\\]]+\\]\\n$`), "whole-file block is >=160B, so the gate-on hybrid marker carries its ev id");
     });
   });
 
@@ -351,7 +351,7 @@ describe("context-reuse gate: read-to-read whole-block reuse (ADR-0016 C)", () =
     });
   });
 
-  test("gate on: a partially overlapping window is delivered in full (no new info omitted)", async () => {
+  test("gate on (T8): a partially overlapping window elides only the exact recorded intersection, complement verbatim", async () => {
     await inFixture(async (fixture) => {
       const delivered = createDeliveredFunctions();
       const evidence = createEvidenceRegistry();
@@ -361,8 +361,116 @@ describe("context-reuse gate: read-to-read whole-block reuse (ADR-0016 C)", () =
         "r2", { path: "src/session.ts", offset: 3, limit: 5 }, undefined, undefined, toolContext(fixture.root),
       );
       const text = textOf(outcome);
-      assert.doesNotMatch(text, /delivered by read/, "the recorded 1-5 block is not wholly inside 3-7");
-      assert.match(text, /validateSession/, "the requested lines arrive whole");
+      assert.match(text, /\[lines 3-\d+: unchanged since delivered by read\]/, "only the exact recorded intersection inside 3-7 is elided; the recorded range is never cropped to claim containment");
+      assert.doesNotMatch(text, /\[lines 1-5:/);
+      assert.match(text, /validateSession/, "complement lines arrive verbatim");
+      assert.match(text, /return state\.expiresAt > Date\.now\(\);/, "the last complement line is served verbatim, not elided");
+    });
+  });
+
+  test("gate on (T8): hybrid marker carries ev:<id> only for blocks >=160B; small blocks and gate-off stay natural", async () => {
+    await inFixture(async (fixture) => {
+      const bigLines = Array.from({ length: 12 }, (_, i) => `export const bigValue${String(i)} = ${String(i)}; // padding padding padding`);
+      await fixture.write("src/big.ts", `${bigLines.join("\n")}\n`);
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const read = gatedReadTool(delivered, evidence, true);
+      await read.execute("r1", { path: "src/big.ts" }, undefined, undefined, toolContext(fixture.root));
+      const second = await read.execute("r2", { path: "src/big.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.match(textOf(second), /unchanged since delivered by read\] \[ev:[^\]]+\]/, "one ev id per elided block header");
+      // small blocks keep the natural marker (the 3-line refresh block is <160B)
+      const d2 = createDeliveredFunctions();
+      const e2 = createEvidenceRegistry();
+      const readSmall = gatedReadTool(d2, e2, true);
+      await readSmall.execute("r1", { path: "src/session.ts", offset: 10, limit: 3 }, undefined, undefined, toolContext(fixture.root));
+      const smallSecond = await readSmall.execute("r2", { path: "src/session.ts", offset: 10, limit: 3 }, undefined, undefined, toolContext(fixture.root));
+      assert.match(textOf(smallSecond), /^\[lines 10-12: unchanged since delivered by read\]/);
+      assert.doesNotMatch(textOf(smallSecond), /\[ev:/);
+      // gate off: byte-identical natural/no-elision behaviour for the read-to-read arm
+      const d3 = createDeliveredFunctions();
+      const e3 = createEvidenceRegistry();
+      const readOff = gatedReadTool(d3, e3, false);
+      const offFirst = await readOff.execute("r1", { path: "src/big.ts" }, undefined, undefined, toolContext(fixture.root));
+      const offSecond = await readOff.execute("r2", { path: "src/big.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(textOf(offSecond), textOf(offFirst), "gate-off byte parity");
+      assert.doesNotMatch(textOf(offSecond), /\[ev:/);
+    });
+  });
+
+  test("gate on (T8): a gate-on direct search mirrors its complete delivered block into the evidence registry with provenance", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const definition = await refreshDefinition(fixture);
+      const structural = fakeStructural({ search: (query) => evidenceResult(query.term === "refreshSession" ? [definition] : []) });
+      const tool = createSearchTool({
+        providers: () => ({ structural, textual: fakeTextual(() => evidenceResult([])) }),
+        resolveWorkspace: async (cwd: string) => workspaceOf(cwd),
+        allowedTools: () => ["read", "search"],
+        defaults: () => ({ role: "worker", modelProfile: "universal" }),
+        now: () => 0,
+        delivered,
+        evidence,
+        contextReuse: () => true,
+      }) as unknown as Registered;
+      await tool.execute("call-search-t8", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(evidence.size(), 1, "complete uncropped search block mirrored");
+      const entries = evidence.candidates({ workspace: fixture.root, path: "src/session.ts", sessionId: "session-reuse", branchId: "leaf-reuse" });
+      assert.equal(entries[0]?.sourceTool, "search");
+      assert.equal(entries[0]?.toolCallId, "call-search-t8");
+      assert.equal(typeof entries[0]?.evidenceId, "string");
+      const deliveredBlock = delivered.lookup(fixture.root, "src/session.ts")[0];
+      assert.equal(deliveredBlock?.evidenceId, entries[0]?.evidenceId, "delivered block and evidence record share the minted id");
+      // Search->Read cross-tool reuse through the evidence arm
+      const read = gatedReadTool(delivered, evidence, true);
+      const outcome = await read.execute("r1", { path: "src/session.ts" }, undefined, undefined, toolContext(fixture.root));
+      assert.match(textOf(outcome), /unchanged since delivered by search/);
+      assert.doesNotMatch(textOf(outcome), /60_000/);
+    });
+  });
+
+  test("gate on (T8): a nested codemode search mirrors nothing into evidence", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const definition = await refreshDefinition(fixture);
+      const structural = fakeStructural({ search: (query) => evidenceResult(query.term === "refreshSession" ? [definition] : []) });
+      const tool = createSearchTool({
+        providers: () => ({ structural, textual: fakeTextual(() => evidenceResult([])) }),
+        resolveWorkspace: async (cwd: string) => workspaceOf(cwd),
+        allowedTools: () => ["read", "search"],
+        defaults: () => ({ role: "worker", modelProfile: "universal" }),
+        now: () => 0,
+        delivered,
+        evidence,
+        contextReuse: () => true,
+        isNestedCall: () => true,
+      }) as unknown as Registered;
+      await tool.execute("call_nested/t8", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(evidence.size(), 0, "nested output goes to the script, never recorded as model-visible");
+      assert.deepEqual(delivered.lookup(fixture.root, "src/session.ts"), []);
+    });
+  });
+
+  test("gate off (T8): a direct search mirrors nothing into evidence (gate-off parity)", async () => {
+    await inFixture(async (fixture) => {
+      const delivered = createDeliveredFunctions();
+      const evidence = createEvidenceRegistry();
+      const definition = await refreshDefinition(fixture);
+      const structural = fakeStructural({ search: (query) => evidenceResult(query.term === "refreshSession" ? [definition] : []) });
+      const tool = createSearchTool({
+        providers: () => ({ structural, textual: fakeTextual(() => evidenceResult([])) }),
+        resolveWorkspace: async (cwd: string) => workspaceOf(cwd),
+        allowedTools: () => ["read", "search"],
+        defaults: () => ({ role: "worker", modelProfile: "universal" }),
+        now: () => 0,
+        delivered,
+        evidence,
+        contextReuse: () => false,
+      }) as unknown as Registered;
+      await tool.execute("call-search-off", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(evidence.size(), 0);
+      assert.equal(delivered.lookup(fixture.root, "src/session.ts").length, 1, "shipped delivered recording unchanged");
     });
   });
 

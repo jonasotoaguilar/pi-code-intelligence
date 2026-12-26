@@ -35,6 +35,7 @@ import {
   splitDeliveredLines,
   type DeliveredFunctions,
 } from "../../context/delivered-functions.ts";
+import type { EvidenceRegistry } from "../../context/evidence/registry.ts";
 import type { AuthorizedScope, RequestContext, WorkspaceIdentity } from "../../../contracts/workspace.ts";
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import {
@@ -89,6 +90,15 @@ export interface SearchToolDeps extends ExploreToolDeps {
    * composition; absent, nothing is recorded and `read` re-delivers everything as before.
    */
   delivered?: DeliveredFunctions;
+  /**
+   * T8: the session evidence registry. When `contextReuse` is on, every complete delivered
+   * block (the same complete/uncropped rules as `delivered`) is mirrored here with its
+   * minted evidenceId and source tool/call provenance, so `read` can reuse it cross-tool.
+   * Nested/codemode calls record nothing. Absent or gate-off, nothing is mirrored.
+   */
+  evidence?: EvidenceRegistry;
+  /** `features.contextReuse` (default off); read live per call. Gate-off search output is unchanged. */
+  contextReuse?: () => boolean;
   /**
    * Whether this call is nested inside another tool (a `codemode` script): nested output goes to
    * the script, not the transcript, so nothing delivered there is recorded as visible to the model.
@@ -1743,6 +1753,13 @@ export function createSearchTool(
     if (deps.isNestedCall?.(toolCallId) === true) {
       return;
     }
+    let reuseOn = false;
+    try {
+      reuseOn = deps.contextReuse?.() === true;
+    } catch {
+      reuseOn = false;
+    }
+    const { sessionId, branchId } = sessionIdsOf(ctx as ToolSessionContext | undefined);
     for (const group of result.groups) {
       for (const item of group.items) {
         if (item.snippet === undefined || item.snippetTruncated === true) {
@@ -1752,11 +1769,31 @@ export function createSearchTool(
         if (lines.length !== item.endLine - item.startLine + 1) {
           continue;
         }
+        const fingerprint = fingerprintDeliveredLines(lines);
+        let evidenceId: string | undefined;
+        if (reuseOn && deps.evidence !== undefined) {
+          evidenceId = deps.evidence.record({
+            workspace: workspaceRoot,
+            path: item.relativePath,
+            startLine: item.startLine,
+            endLine: item.endLine,
+            contentHash: fingerprint,
+            sourceTool: "search",
+            toolCallId,
+            ...(item.symbol === undefined ? {} : { symbol: item.symbol }),
+            complete: true,
+            freshnessClass: "verified-range",
+            sessionId,
+            branchId,
+            observedInTranscript: true,
+          });
+        }
         delivered.record(workspaceRoot, item.relativePath, {
           startLine: item.startLine,
           endLine: item.endLine,
           ...(item.symbol === undefined ? {} : { symbol: item.symbol }),
-          fingerprint: fingerprintDeliveredLines(lines),
+          fingerprint,
+          ...(evidenceId === undefined ? {} : { evidenceId }),
         });
       }
     }

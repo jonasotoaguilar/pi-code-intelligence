@@ -1214,10 +1214,18 @@ const HOST_READ_NOTICE_SUFFIX =
  * name their own source tool (a gate-on read delivery says so). Anything else keeps the
  * shipped `search` wording byte for byte.
  */
-function deliveredBlockMarker(block: DeliveredBlock, sourceTool?: string): string {
+function deliveredBlockMarker(block: DeliveredBlock, sourceTool?: string, evidenceId?: string, blockBytes = 0, reuseGateOn = false): string {
   const name = block.symbol === undefined ? "" : `${block.symbol} `;
   const by = sourceTool === "read" ? "read" : "search";
-  return `[lines ${String(block.startLine)}-${String(block.endLine)}: ${name}unchanged since delivered by ${by}]`;
+  const base = `[lines ${String(block.startLine)}-${String(block.endLine)}: ${name}unchanged since delivered by ${by}]`;
+  // T8 adaptive representation: the shipped natural marker stays for small blocks (<160B,
+  // the SQZ utility floor) and whenever the contextReuse gate is off (byte parity). Gate-on
+  // blocks at/above the floor append one hybrid reference per elided block header — never
+  // per line, never a mandatory field/tool/chain.
+  if (reuseGateOn && evidenceId !== undefined && evidenceId.length > 0 && blockBytes >= 160) {
+    return `${base} [ev:${evidenceId}]`;
+  }
+  return base;
 }
 
 /** The contextReuse gate, fail-open: a throwing accessor reads as off (shipped behavior). */
@@ -1234,6 +1242,9 @@ interface ElisionCandidate {
   readonly block: DeliveredBlock;
   readonly sourceTool?: string;
   readonly evidence?: EvidenceRecord;
+  /** The exact line span elided in this window (the intersection for evidence candidates). */
+  readonly effectiveStart?: number;
+  readonly effectiveEnd?: number;
 }
 
 /**
@@ -1300,10 +1311,22 @@ async function elidedDeliveredText(
           endLine: entry.endLine,
           fingerprint: entry.contentHash,
           ...(entry.symbol === undefined ? {} : { symbol: entry.symbol }),
+          ...(entry.evidenceId === undefined ? {} : { evidenceId: entry.evidenceId }),
         },
         sourceTool: entry.sourceTool,
         evidence: entry,
       });
+    }
+    // A search block mirrored into both registries must elide once, through its
+    // evidence-backed candidate (which carries the id and the sufficiency rule).
+    const evidenceRanges = new Set(
+      candidates.filter((c) => c.evidence !== undefined).map((c) => `${String(c.block.startLine)}-${String(c.block.endLine)}`),
+    );
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const c = candidates[i]!;
+      if (c.evidence === undefined && evidenceRanges.has(`${String(c.block.startLine)}-${String(c.block.endLine)}`)) {
+        candidates.splice(i, 1);
+      }
     }
   }
   if (candidates.length === 0) {
@@ -1326,35 +1349,46 @@ async function elidedDeliveredText(
   }
   const windowStart = Math.max(1, Math.floor(call.offset ?? 1));
   const windowEnd = windowStart + bodyLines.length - 1;
-  const eligible = candidates
-    .filter((candidate) => {
-      const block = candidate.block;
-      if (!(block.startLine >= windowStart && block.endLine <= windowEnd && block.endLine <= fileLines.length)) {
-        return false;
-      }
-      const currentHash = fingerprintDeliveredLines(fileLines.slice(block.startLine - 1, block.endLine));
-      if (currentHash !== block.fingerprint) {
-        return false;
-      }
+  const eligible: ElisionCandidate[] = [];
+  for (const candidate of candidates) {
+    const block = candidate.block;
+    if (!(block.startLine >= 1 && block.endLine <= fileLines.length)) continue;
+    // The whole recorded range is re-hashed against current file bytes first: freshness
+    // is proven over the recorded range itself, never over a range cropped to fit.
+    const currentHash = fingerprintDeliveredLines(fileLines.slice(block.startLine - 1, block.endLine));
+    if (currentHash !== block.fingerprint) continue;
+    if (candidate.evidence !== undefined) {
+      // Visibility + freshness both required (ADR-0016 sufficiency over the recorded range).
+      if (!classifySufficiency(candidate.evidence, currentHash).reusable) continue;
+      // T8 partial overlap: elide only the exact intersection with this window and serve
+      // the complement verbatim. The recorded range is never cropped to manufacture a hit;
+      // its full-range hash above is what licences the intersection lines.
+      const effectiveStart = Math.max(block.startLine, windowStart);
+      const effectiveEnd = Math.min(block.endLine, windowEnd);
+      if (effectiveStart > effectiveEnd) continue;
+      const bodySlice = bodyLines.slice(effectiveStart - windowStart, effectiveEnd - windowStart + 1);
+      const fileSlice = fileLines.slice(effectiveStart - 1, effectiveEnd);
+      if (fingerprintDeliveredLines(bodySlice) !== fingerprintDeliveredLines(fileSlice)) continue;
+      eligible.push({ ...candidate, effectiveStart, effectiveEnd });
+    } else {
+      // Shipped search-delivered blocks keep their whole-block rule exactly (byte parity,
+      // gate off included): wholly inside the window, body lines hash-equal.
+      if (!(block.startLine >= windowStart && block.endLine <= windowEnd)) continue;
       if (
         fingerprintDeliveredLines(bodyLines.slice(block.startLine - windowStart, block.endLine - windowStart + 1)) !==
         block.fingerprint
-      ) {
-        return false;
-      }
-      // Evidence-backed candidates must also pass the ADR-0016 sufficiency rule
-      // (complete, transcript-observed, stable class, non-dynamic source); the shipped
-      // search candidates keep their existing hash-verified rule exactly.
-      return candidate.evidence === undefined || classifySufficiency(candidate.evidence, currentHash).reusable;
-    })
-    .sort((a, b) => a.block.startLine - b.block.startLine || b.block.endLine - a.block.endLine);
+      ) continue;
+      eligible.push({ ...candidate, effectiveStart: block.startLine, effectiveEnd: block.endLine });
+    }
+  }
+  eligible.sort((a, b) => (a.effectiveStart ?? 0) - (b.effectiveStart ?? 0) || (b.effectiveEnd ?? 0) - (a.effectiveEnd ?? 0));
   if (eligible.length === 0) {
     return undefined;
   }
   const kept: ElisionCandidate[] = [];
   for (const candidate of eligible) {
     const last = kept[kept.length - 1];
-    if (last !== undefined && candidate.block.startLine <= last.block.endLine) {
+    if (last !== undefined && (candidate.effectiveStart ?? 0) <= (last.effectiveEnd ?? 0)) {
       continue;
     }
     kept.push(candidate);
@@ -1362,10 +1396,16 @@ async function elidedDeliveredText(
   const output: string[] = [];
   let cursor = 0;
   for (const candidate of kept) {
-    const block = candidate.block;
-    const from = block.startLine - windowStart;
-    const to = block.endLine - windowStart;
-    output.push(...bodyLines.slice(cursor, from), deliveredBlockMarker(block, candidate.sourceTool));
+    const start = candidate.effectiveStart ?? candidate.block.startLine;
+    const end = candidate.effectiveEnd ?? candidate.block.endLine;
+    const effectiveBlock: DeliveredBlock = { ...candidate.block, startLine: start, endLine: end };
+    const blockBytes = Buffer.byteLength(fileLines.slice(start - 1, end).join("\n"), "utf8");
+    const from = start - windowStart;
+    const to = end - windowStart;
+    output.push(
+      ...bodyLines.slice(cursor, from),
+      deliveredBlockMarker(effectiveBlock, candidate.sourceTool, candidate.block.evidenceId ?? candidate.evidence?.evidenceId, blockBytes, reuseGateOn),
+    );
     cursor = to + 1;
   }
   output.push(...bodyLines.slice(cursor));
@@ -1383,7 +1423,7 @@ async function elidedDeliveredText(
  */
 async function recordReadEvidence(
   deps: ReadReplacementDeps,
-  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown },
+  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown; readonly toolCallId?: string },
   text: string,
 ): Promise<void> {
   const evidence = deps.evidence;
@@ -1427,6 +1467,7 @@ async function recordReadEvidence(
       endLine: startLine + bodyLines.length - 1,
       contentHash: fingerprintDeliveredLines(bodyLines),
       sourceTool: "read",
+      ...(call.toolCallId === undefined ? {} : { toolCallId: call.toolCallId }),
       complete: true,
       freshnessClass: "verified-range",
       sessionId,
@@ -1962,7 +2003,7 @@ export function createReadReplacementTool(
         deps.evidence !== undefined &&
         (native as { isError?: unknown }).isError !== true
       ) {
-        await recordReadEvidence(deps, { path: params.path, offset: params.offset, ctx }, text);
+        await recordReadEvidence(deps, { path: params.path, offset: params.offset, ctx, toolCallId }, text);
       }
       const visibleText = elided ?? text;
       const composedText = outlineFooter === undefined ? visibleText : `${visibleText}\n\n${outlineFooter}`;

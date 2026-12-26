@@ -2056,6 +2056,8 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           resolveWorkspaceFresh: resolveWorkspaceFresh,
           delivered: deliveredFunctions,
+          evidence: evidenceRegistry,
+          contextReuse: () => box.state.config.features.contextReuse === true,
           isNestedCall: (id) => nestedToolCallIds.has(id),
           authorization: () => searchPlan(box.state, pi, options.onContextEngineCall),
           telemetry: () => box.state.telemetry,
@@ -2156,6 +2158,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   pi.on("session_shutdown", () =>
     serialized(async () => {
       resetResponseProbe();
+      deliveredFunctions.clearAll();
       readSnapshots.clearAll();
       evidenceRegistry.clearAll();
       // ADR-0021: shutdown drops the session-scoped verification store contents.
@@ -2174,6 +2177,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
   // build); possible-mutation successful bash results note their resolved target workspace below.
   registerMutationResultHook(pi, mutations, {
     snapshots: readSnapshots,
+    evidence: evidenceRegistry,
+    delivered: deliveredFunctions,
+    contextReuse: () => box.state.config.features.contextReuse === true,
+    isNestedCall: (id) => nestedToolCallIds.has(id),
     onMutation: (facts, cwd) => {
       noteCiePathChanged(box.state.cieIndexManager, cwd ?? box.state.cwd, facts.path);
     },
