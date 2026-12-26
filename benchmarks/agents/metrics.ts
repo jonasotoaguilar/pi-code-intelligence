@@ -6,6 +6,7 @@ import type {
   ArgumentCounts,
   ArgumentSelector,
   CellMetrics,
+  ContextGrowth,
   CostSource,
   ObservedRecord,
   PreMutationMetrics,
@@ -31,7 +32,13 @@ import type {
  * here rather than captured separately.
  *
  * The reported wall time is the prompt-to-settle window plus the index preparation the cell paid
- * for before that window opened, which is also kept as its own field.
+ * for before that window opened, which is also kept as its own field. Decomposition (never sum
+ * `wallTimeMs` + `indexPrepMs`): `wallTimeMs = activeWallTimeMs + indexPrepMs`.
+ *
+ * Per-request prompt sizes (`input + cacheRead + cacheWrite`, the cache semantics documented on
+ * `cacheHitRatio`) are kept as `contextGrowth`; a cell with no reported usage records nothing.
+ * Delivered tool results repeating an already-delivered identical text (same hash in
+ * `summarizeToolResults`) are counted as `repeatedResultCount`.
  *
  * When a mutation first succeeds, a snapshot of the spend at that call's decision point is kept as
  * `preMutation`: calls started before it, non-mutation result bytes shown before it, and the
@@ -491,6 +498,31 @@ export function summarizeToolResults(records: readonly ObservedRecord[]): readon
   return summaries;
 }
 
+/**
+ * Results repeating an already-delivered identical text: every summary after the first with a
+ * given hash (RESULTS, not distinct hashes), so 3 identical deliveries count 2 repeats.
+ */
+export function countRepeatedResults(summaries: readonly ToolResultSummary[]): number {
+  const seen = new Set<string>();
+  let repeated = 0;
+  for (const summary of summaries) {
+    if (seen.has(summary.hash)) repeated += 1;
+    else seen.add(summary.hash);
+  }
+  return repeated;
+}
+
+/** Prompt tokens of one reported usage record, or undefined when it reports no token counts at all (mirrors `accumulate`). */
+function promptTokensOf(usage: Record<string, unknown>): number | undefined {
+  const input = numberAt(usage["input"]);
+  const output = numberAt(usage["output"]);
+  const total = numberAt(usage["totalTokens"]);
+  if (input === undefined && output === undefined && total === undefined) {
+    return undefined;
+  }
+  return (input ?? 0) + (numberAt(usage["cacheRead"]) ?? 0) + (numberAt(usage["cacheWrite"]) ?? 0);
+}
+
 function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): void {
   const input = numberAt(usage["input"]);
   const output = numberAt(usage["output"]);
@@ -642,6 +674,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   const commandTokens: Record<string, number> = {};
   const commandCd = { calls: 0, first: 0 };
   let turns = 0;
+  const promptTokenSizes: number[] = [];
   let currentTurn = 0;
   let directToolCalls = 0;
   let nestedToolCalls = 0;
@@ -923,6 +956,10 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           const reported = objectAt(message["usage"]);
           if (reported !== undefined) {
             accumulate(usage, reported);
+            const promptTokens = promptTokensOf(reported);
+            if (promptTokens !== undefined) {
+              promptTokenSizes.push(promptTokens);
+            }
           }
         }
         break;
@@ -939,6 +976,20 @@ export function extractMetrics(input: MetricInput): CellMetrics {
 
   const totals: TokenUsage = tokenUsageOf(usage);
   const costSource: CostSource = costSourceOf(usage);
+  const indexPrepMs = input.indexPrepMs ?? 0;
+  const wallTimeMs = Math.max(0, input.finishedAtMs - input.startedAtMs) + indexPrepMs;
+  const firstPromptTokens = promptTokenSizes[0];
+  const lastPromptTokens = promptTokenSizes[promptTokenSizes.length - 1];
+  const contextGrowth: ContextGrowth | undefined =
+    firstPromptTokens === undefined || lastPromptTokens === undefined
+      ? undefined
+      : {
+          requests: promptTokenSizes.length,
+          firstPromptTokens,
+          lastPromptTokens,
+          deltaTokens: lastPromptTokens - firstPromptTokens,
+        };
+  const repeatedResultCount = countRepeatedResults(summarizeToolResults(input.records));
 
   return {
     turns,
@@ -948,8 +999,11 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     commandExecutions,
     timeToFirstEditMs,
     timeToFirstToolMs,
-    wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs) + (input.indexPrepMs ?? 0),
-    indexPrepMs: input.indexPrepMs ?? 0,
+    wallTimeMs,
+    activeWallTimeMs: Math.max(0, wallTimeMs - indexPrepMs),
+    indexPrepMs,
+    ...(contextGrowth === undefined ? {} : { contextGrowth }),
+    repeatedResultCount,
     toolCallsByName,
     toolSequence,
     filesRead: [...filesRead].sort(),

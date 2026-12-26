@@ -633,6 +633,23 @@ export interface SearchAdoptionMetrics {
   readonly searchResolvedUnreported: number;
 }
 
+/**
+ * Per-request prompt-size growth for one cell, in provider-reported prompt tokens
+ * (`input + cacheRead + cacheWrite` of each assistant request; the same cache
+ * semantics as `cacheHitRatio`). Absent — never zeros — when the provider reported
+ * no usage for the cell (S7: "No representar valores desconocidos como cero").
+ */
+export interface ContextGrowth {
+  /** Assistant requests whose usage was reported. */
+  readonly requests: number;
+  /** Prompt tokens of the first reported request. */
+  readonly firstPromptTokens: number;
+  /** Prompt tokens of the last reported request. */
+  readonly lastPromptTokens: number;
+  /** `lastPromptTokens - firstPromptTokens` (tokens). */
+  readonly deltaTokens: number;
+}
+
 export interface CellMetrics {
   readonly turns: number;
   readonly directToolCalls: number;
@@ -642,13 +659,24 @@ export interface CellMetrics {
   readonly timeToFirstEditMs: number | undefined;
   /** Prompt accepted to the first `tool_execution_start`; undefined when no tool was called. */
   readonly timeToFirstToolMs: number | undefined;
-  /** Prompt accepted through the final settle, plus index preparation. */
+  /**
+   * Prompt accepted through the final settle, plus index preparation. Decomposition:
+   * `wallTimeMs = activeWallTimeMs + indexPrepMs` — do NOT sum `wallTimeMs` and
+   * `indexPrepMs` together, or the preparation is counted twice (S9).
+   */
   readonly wallTimeMs: number;
+  /** Prompt-to-settle window alone: `wallTimeMs - indexPrepMs`, never negative. */
+  readonly activeWallTimeMs?: number;
   /**
    * Time the runner spent building the arm's CodeGraph index before the prompt was accepted.
-   * Always present; zero for every arm that needs no index (A, C and D).
+   * Always present; zero for every arm that needs no index (A, C and D). Already included
+   * in `wallTimeMs`; see the decomposition on that field.
    */
   readonly indexPrepMs: number;
+  /** Prompt-token growth across reported assistant requests; absent when none reported usage. */
+  readonly contextGrowth?: ContextGrowth;
+  /** Delivered tool results whose text hash repeats an already-delivered result. */
+  readonly repeatedResultCount?: number;
   readonly toolCallsByName: Readonly<Record<string, number>>;
   /** Every direct tool call in the order it started, so a flow can be read and not guessed. */
   readonly toolSequence: readonly string[];

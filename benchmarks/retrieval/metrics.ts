@@ -16,9 +16,24 @@ export interface LevelScore {
   readonly mrr: number;
 }
 
+/**
+ * Span-level line metrics, all dimensionless ratios in [0, 1] whose unit is LINES
+ * (inclusive line counts), not ranges: recall = covered gold lines / gold lines,
+ * precision = covered gold lines / returned lines in files that have gold, and
+ * f1 = harmonic mean of the two. Unlike {@link overlapsGold} they credit partial
+ * coverage proportionally, so a 1-line hit on a 30-line gold range recalls 1/30.
+ */
+export interface SpanLineScore {
+  readonly recall: number;
+  readonly precision: number;
+  readonly f1: number;
+}
+
 export interface QueryScore {
   readonly files: LevelScore;
   readonly ranges: LevelScore;
+  /** Line-level span score over the first 10 items; see {@link SpanLineScore}. */
+  readonly spanLines: SpanLineScore;
   /** Recall milestones reported by BENCHMARKS §5 as diagnostics, not as the headline. */
   readonly recallAt24: number;
   readonly rangeRecallAt24: number;
@@ -108,6 +123,86 @@ export function precisionRanges(items: readonly RetrievedItem[], gold: readonly 
   return relevant / considered.length;
 }
 
+/** Total lines in the union of inclusive [start, end] intervals (overlaps counted once). */
+function unionLineCount(intervals: readonly { readonly start: number; readonly end: number }[]): number {
+  if (intervals.length === 0) return 0;
+  const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+  let total = 0;
+  let curStart = sorted[0]?.start ?? 0;
+  let curEnd = sorted[0]?.end ?? 0;
+  for (const iv of sorted.slice(1)) {
+    if (iv.start <= curEnd + 1) {
+      curEnd = Math.max(curEnd, iv.end);
+    } else {
+      total += curEnd - curStart + 1;
+      curStart = iv.start;
+      curEnd = iv.end;
+    }
+  }
+  return total + (curEnd - curStart + 1);
+}
+
+/**
+ * Line counts behind {@link SpanLineScore} over the first k items, in LINES: gold lines
+ * are the union of gold ranges per file, covered lines the union of their intersections
+ * with returned ranges, and returned lines the union of returned ranges in gold files.
+ */
+function spanLineCounts(
+  items: readonly RetrievedItem[],
+  gold: readonly GoldRange[],
+  k: number,
+): { readonly goldLines: number; readonly coveredLines: number; readonly returnedLines: number } {
+  const considered = items.slice(0, k);
+  const goldFiles = new Set(gold.map((r) => r.file));
+  // Lines are only comparable within one file, so every union is taken per file and summed.
+  const byFile = (intervals: readonly { readonly file: string; readonly start: number; readonly end: number }[]): number => {
+    const grouped = new Map<string, { start: number; end: number }[]>();
+    for (const iv of intervals) grouped.set(iv.file, [...(grouped.get(iv.file) ?? []), iv]);
+    return [...grouped.values()].reduce((sum, list) => sum + unionLineCount(list), 0);
+  };
+  const goldLines = byFile(gold.map((r) => ({ file: r.file, start: r.startLine, end: r.endLine })));
+  const intersections: { file: string; start: number; end: number }[] = [];
+  for (const range of gold) {
+    for (const item of considered) {
+      if (item.file !== range.file) continue;
+      const start = Math.max(item.startLine, range.startLine);
+      const end = Math.min(item.endLine, range.endLine);
+      if (start <= end) intersections.push({ file: range.file, start, end });
+    }
+  }
+  const returnedLines = byFile(
+    considered.filter((item) => goldFiles.has(item.file)).map((item) => ({ file: item.file, start: item.startLine, end: item.endLine })),
+  );
+  return { goldLines, coveredLines: byFile(intersections), returnedLines };
+}
+
+/** Line recall over the first k items: covered gold lines / gold lines (LINES). Empty gold: {@link EMPTY_GOLD_RECALL}. */
+export function lineRecall(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
+  const { goldLines, coveredLines } = spanLineCounts(items, gold, k);
+  return goldLines === 0 ? EMPTY_GOLD_RECALL : coveredLines / goldLines;
+}
+
+/** Line precision over the first k items: covered gold lines / returned lines in gold files (LINES). */
+export function linePrecision(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
+  const { coveredLines, returnedLines } = spanLineCounts(items, gold, k);
+  return returnedLines === 0 ? 0 : coveredLines / returnedLines;
+}
+
+/** Harmonic mean of {@link lineRecall} and {@link linePrecision}; 0 when both are 0. */
+export function lineF1(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
+  const recall = lineRecall(items, gold, k);
+  const precision = linePrecision(items, gold, k);
+  return recall + precision === 0 ? 0 : (2 * recall * precision) / (recall + precision);
+}
+
+/** The three span-level line metrics together over the first k items. */
+export function spanLineScore(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): SpanLineScore {
+  const { goldLines, coveredLines, returnedLines } = spanLineCounts(items, gold, k);
+  const recall = goldLines === 0 ? EMPTY_GOLD_RECALL : coveredLines / goldLines;
+  const precision = returnedLines === 0 ? 0 : coveredLines / returnedLines;
+  return { recall, precision, f1: recall + precision === 0 ? 0 : (2 * recall * precision) / (recall + precision) };
+}
+
 /** `relevant retrieved / retrieved count` at file level, over distinct files in the first k items. */
 export function precisionFiles(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
   const files: string[] = [];
@@ -169,6 +264,7 @@ export function scoreQuery(
   return {
     files: levelScore(items, gold, budget, "file"),
     ranges: levelScore(items, gold, budget, "range"),
+    spanLines: spanLineScore(items, gold, 10),
     recallAt24: recallFiles(items, gold, 24),
     rangeRecallAt24: recallRanges(items, gold, 24),
   };
@@ -277,6 +373,11 @@ export function meanScores(scores: readonly QueryScore[]): QueryScore {
       recallAtBudget: meanOf((score) => score.ranges.recallAtBudget),
       precisionAt10: meanOf((score) => score.ranges.precisionAt10),
       mrr: meanOf((score) => score.ranges.mrr),
+    },
+    spanLines: {
+      recall: meanOf((score) => score.spanLines.recall),
+      precision: meanOf((score) => score.spanLines.precision),
+      f1: meanOf((score) => score.spanLines.f1),
     },
     recallAt24: meanOf((score) => score.recallAt24),
     rangeRecallAt24: meanOf((score) => score.rangeRecallAt24),
