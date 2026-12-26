@@ -89,11 +89,23 @@ function payloadBytes(surface: Surface): number {
  * description shrunk (-152) with guideline multi-file guidance (+62 net, tail-footer sentence removed:
  * 781), bash guideline purpose duplication removed (-25: 435).
  * read 781 + grep 54 + edit 948 + bash 435 = 2218; budget lowered to 2234.
+ *
+ * Prefix diet (bench-v3 screening E16/S21, measured 2026-12-26): semantic-preserving rewrites of
+ * the same surfaces only — read `reads` description, snippet and guideline connective prose (-124: 657),
+ * edit guideline and per-property schema descriptions dropped/shortened, item-form sentence kept
+ * (-748: 200), bash `workdir` description (-60: 375 incl. loadout). No schema property, handler,
+ * or contract sentence other than measured wording changed.
+ * read 657 + grep 54 + edit 200 + bash 375 = 1286; budget lowered to 1303.
+ *
+ * Semantic restorations (S21/S28): read guideline filler trimmed (-6: 651); search description
+ * honesty sentence and outline-or-ranges bridge restored with filler trims in the same
+ * descriptions, keeping the prefix-diet total within its 5230-byte cap.
+ * read 651 + grep 54 + edit 200 + bash 375 = 1280 (budget 1303 unchanged).
  */
-const TOTAL_BUDGET_BYTES = 2234;
-const EXPECTED_TOTAL_BYTES = 2218;
+const TOTAL_BUDGET_BYTES = 1303;
+const EXPECTED_TOTAL_BYTES = 1280;
 const EXPECTED_BASH_LOADOUT_BYTES = 54;
-const EXPECTED_DELTAS = { read: 781, grep: 54, edit: 948, bash: 435 } as const;
+const EXPECTED_DELTAS = { read: 651, grep: 54, edit: 200, bash: 375 } as const;
 
 describe("the declared-plus-prompt payload budget", () => {
   test("the four replaced tools pin their per-tool deltas and stay within the total budget", () => {
@@ -140,7 +152,7 @@ describe("the declared-plus-prompt payload budget", () => {
     }
 
     assert.deepEqual(deltas, EXPECTED_DELTAS, "each tool's declared-plus-prompt delta is pinned");
-    assert.equal(total, EXPECTED_TOTAL_BYTES, "781 + 54 + 948 + 435 = 2218");
+    assert.equal(total, EXPECTED_TOTAL_BYTES, "651 + 54 + 200 + 375 = 1280");
     assert.ok(
       total <= TOTAL_BUDGET_BYTES,
       `declared-plus-prompt delta is ${String(total)} bytes, over the ${String(TOTAL_BUDGET_BYTES)}-byte budget: ${JSON.stringify(deltas)}`,

@@ -25,6 +25,8 @@ export interface DeliveredBlock {
   readonly fingerprint: string;
   /** T8: the shared evidence id when this block was also mirrored into the evidence registry. */
   readonly evidenceId?: string;
+  /** F15: generation the producing operation started in; stale generations are dropped on record. */
+  readonly generation?: number;
 }
 
 /** The session registry `search` writes and `read` consults; one instance per session. */
@@ -40,6 +42,10 @@ export interface DeliveredFunctions {
   clear(workspaceRoot?: string, relativePath?: string): void;
   /** Drops every recorded block; the compaction/session-restart invalidation hook. */
   clearAll(): void;
+  /** F15: current context generation; advanced by `clearAll()`/`advanceGeneration()`. */
+  generation(): number;
+  /** F15: voids in-flight writes that captured an earlier generation. */
+  advanceGeneration(): number;
 }
 
 /**
@@ -82,9 +88,11 @@ const MAX_BLOCKS_PER_FILE = 512;
 
 export function createDeliveredFunctions(): DeliveredFunctions {
   const byFile = new Map<string, DeliveredBlock[]>();
+  let generation = 0;
 
   return {
     record(workspaceRoot, relativePath, block) {
+      if (block.generation !== undefined && block.generation !== generation) return; // late write (F15)
       if (!(block.startLine >= 1 && block.endLine >= block.startLine) || block.fingerprint.length === 0) {
         return;
       }
@@ -127,6 +135,16 @@ export function createDeliveredFunctions(): DeliveredFunctions {
 
     clearAll() {
       byFile.clear();
+      generation += 1; // compact/tree/session-change voids late writes (F15)
+    },
+
+    generation() {
+      return generation;
+    },
+
+    advanceGeneration() {
+      generation += 1;
+      return generation;
     },
   };
 }

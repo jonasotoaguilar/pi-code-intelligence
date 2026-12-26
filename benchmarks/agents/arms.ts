@@ -82,6 +82,21 @@ const NATIVE: ArmDefinition = {
   backendTools: [],
 };
 
+/**
+ * S20 baseline A-CM: vanilla Pi plus the CodeMode equivalent surface. It is arm A's exact
+ * native surface (whose tool list already selects `codemode`) under its own id, so a report
+ * never merges the A and A-CM cells.
+ */
+const VANILLA_CODEMODE: ArmDefinition = {
+  id: "A-CM",
+  label: "vanilla-pi-codemode",
+  summary: "Vanilla Pi with the CodeMode equivalent surface (arm A alias): no extension, native tools only.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+};
+
 const CONVENTIONAL: ArmDefinition = {
   id: "B",
   label: "conventional-codegraph",
@@ -262,6 +277,112 @@ export const PRODUCT_SEARCH: ArmDefinition = {
   integration: { mode: "replacement", replaceTools: ["bash"] },
   cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
 };
+
+/**
+ * Arm SNORW: arm S with `rewrite` registration suppressed (`features.rewrite: false`) and
+ * `rewrite` removed from the selected tool set, so its schema/description never reaches the
+ * model. Everything else is arm S exactly (production `search` on, bash replacement).
+ */
+export const PRODUCT_SEARCH_NO_REWRITE: ArmDefinition = {
+  id: "SNORW",
+  label: "product-search-no-rewrite",
+  summary:
+    "Arm S with features.rewrite=false and rewrite not selected: the rewrite declaration is removed " +
+    "from the prompt prefix; production search stays on.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS.filter((name) => name !== "rewrite")],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * Arm SMIN: arm S with both `search` and `rewrite` registration suppressed
+ * (`features.search: false`, `features.rewrite: false`) and both names removed from the
+ * selected tool set. Unlike SI (whose `search` is re-registered by a bench extension), SMIN
+ * declares neither tool, so it is the true both-off surface variant.
+ */
+export const PRODUCT_SEARCH_MINIMAL: ArmDefinition = {
+  id: "SMIN",
+  label: "product-search-minimal",
+  summary:
+    "Arm S with features.search=false and features.rewrite=false, neither tool selected and no " +
+    "bench search extension: the minimal declared surface.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS.filter((name) => name !== "search" && name !== "rewrite")],
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * The surface-variant arms, kept in their own list and out of `ARMS` and every recorded list so
+ * default suite plans and cell counts keep their meaning. Selectable through `selectableArms`
+ * on `workflow` and `tooling` only.
+ */
+export const SURFACE_VARIANT_ARMS: readonly ArmDefinition[] = [
+  PRODUCT_SEARCH_NO_REWRITE,
+  PRODUCT_SEARCH_MINIMAL,
+];
+
+/**
+ * Replacement-ablation arms: vanilla Pi (arm A's exact native tool selection, no `search`,
+ * no `rewrite`, no grep/find/ls hiding) plus exactly one same-name replacement. SMIN keeps
+ * the shipped replacement trio `[read, edit, bash]`; these arms split that trio so each
+ * replacement's prompt prefix (its own `promptSnippet`/`promptGuidelines`, which travel with
+ * its registration in `lib/pi/index.ts`) is charged to its own arm. They live in their own
+ * list, are appended to no default plan, and are selectable on `workflow`/`tooling` only.
+ * The layer pins `features.search`/`features.rewrite` off (both ship on) and the single
+ * replacement; see the early return in {@link featureLayerForArm}.
+ */
+function replacementAblationArm(
+  id: "SRD" | "SED" | "SBS",
+  label: string,
+  summary: string,
+  replaced: "read" | "edit" | "bash",
+): ArmDefinition {
+  return {
+    id,
+    label,
+    summary,
+    features: { explore: false, recall: false, outputShaping: false },
+    extensions: [PACKAGE_EXTENSION],
+    tools: NATIVE_TOOLS,
+    backendTools: [],
+    integration: { mode: "replacement", replaceTools: [replaced] },
+    cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+  };
+}
+
+export const REPLACEMENT_ABLATION_READ: ArmDefinition = replacementAblationArm(
+  "SRD",
+  "single-read-replacement",
+  "Vanilla Pi plus this package's read replacement only (replaceTools [read]); no search, no rewrite, no grep replacement, no find/ls hiding.",
+  "read",
+);
+
+export const REPLACEMENT_ABLATION_EDIT: ArmDefinition = replacementAblationArm(
+  "SED",
+  "single-edit-replacement",
+  "Vanilla Pi plus this package's edit replacement only (replaceTools [edit]); no search, no rewrite, no grep replacement, no find/ls hiding.",
+  "edit",
+);
+
+export const REPLACEMENT_ABLATION_BASH: ArmDefinition = replacementAblationArm(
+  "SBS",
+  "single-bash-replacement",
+  "Vanilla Pi plus this package's bash replacement only (replaceTools [bash]); no search, no rewrite, no grep replacement, no find/ls hiding.",
+  "bash",
+);
+
+/** The single-replacement ablation arms, selectable on `workflow`/`tooling` only; never a default plan. */
+export const REPLACEMENT_ABLATION_ARMS: readonly ArmDefinition[] = [
+  REPLACEMENT_ABLATION_READ,
+  REPLACEMENT_ABLATION_EDIT,
+  REPLACEMENT_ABLATION_BASH,
+];
 
 /** Same as S, with native grep/find hidden from the selected tool set: one discovery entry point. */
 export const PRODUCT_SEARCH_ONLY: ArmDefinition = {
@@ -986,6 +1107,15 @@ export function armDeviationNote(arm: ArmDefinition): string {
   if (arm.id === CONTEXT_ENGINE.id) {
     return "HEAD plus plannerBudgets/projectContext/staticAnalysis on; memoryContext off (no host memory client seam) and handoffContext off (no host bundle seam in runner)";
   }
+  if (arm.id === PRODUCT_SEARCH_NO_REWRITE.id) {
+    return "HEAD shipped defaults plus features.rewrite=false in its bench layer; rewrite not selected";
+  }
+  if (arm.id === PRODUCT_SEARCH_MINIMAL.id) {
+    return "HEAD shipped defaults plus features.search=false and features.rewrite=false in its bench layer; neither tool selected";
+  }
+  if (REPLACEMENT_ABLATION_ARMS.some((candidate) => candidate.id === arm.id)) {
+    return `vanilla Pi plus integration.replaceTools [${arm.integration?.replaceTools.join(", ") ?? ""}] only; features.search=false and features.rewrite=false in its bench layer; native tool selection unchanged, nothing hidden`;
+  }
   if (arm.id === PRODUCT_SEARCH.id) {
     return "HEAD shipped defaults (stock S arm, unmodified)";
   }
@@ -1119,6 +1249,53 @@ const PRODUCT_SEARCH_HIDDEN: ArmDefinition = {
 
 export const HIDE_TOOLS_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_HIDDEN];
 
+/**
+ * S20 baseline B (best validated configuration): arm S's exact surface under its own id, so
+ * promotion is a one-row change in {@link BASELINE_ARMS} and never a merged S/B report group.
+ * The pre-existing arm B (conventional CodeGraph) keeps its recorded meaning untouched; the
+ * baseline namespace is distinct from it.
+ */
+const BEST_VALIDATED: ArmDefinition = {
+  id: "BV",
+  label: "best-validated",
+  summary:
+    "Best validated configuration (S20 baseline B): the frozen validated S surface under its own id.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * The six S20 baselines as one explicit table. Each row aliases an existing arm definition
+ * (no duplicated runner logic); S0 records its pinned checkout commit instead of managing
+ * checkouts, and B points at the validated surface until a promotion changes this row.
+ */
+export type BaselineId = "A" | "A-CM" | "S" | "S0" | "C" | "B";
+
+export interface BaselineArm {
+  readonly baselineId: BaselineId;
+  readonly arm: ArmDefinition;
+  readonly note: string;
+}
+
+export const BASELINE_ARMS: readonly BaselineArm[] = [
+  { baselineId: "A", arm: NATIVE, note: "vanilla Pi" },
+  { baselineId: "A-CM", arm: VANILLA_CODEMODE, note: "vanilla Pi + CodeMode equivalent surface (A alias, own id)" },
+  { baselineId: "S", arm: PRODUCT_SEARCH, note: "current plugin frozen (HEAD shipped defaults)" },
+  { baselineId: "S0", arm: BASELINE_PRODUCT_SEARCH, note: `previous best version in an isolated checkout at ${BASELINE_PACKAGE_COMMIT} via --baseline-package-root` },
+  { baselineId: "C", arm: EXPLORE, note: "candidate (this checkout's explore arm)" },
+  { baselineId: "B", arm: BEST_VALIDATED, note: "best validated configuration; currently the validated S surface" },
+];
+
+export function baselineArmById(id: BaselineId): BaselineArm {
+  const row = BASELINE_ARMS.find((candidate) => candidate.baselineId === id);
+  if (row === undefined) throw new Error(`unknown baseline ${id}`);
+  return row;
+}
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -1154,8 +1331,12 @@ export function armById(id: ArmId): ArmDefinition {
     ...CODEMODE_GUIDANCE_ARMS,
     ...SEARCH_OPERATIONS_ARMS,
     ...HIDE_TOOLS_ARMS,
+    ...SURFACE_VARIANT_ARMS,
+    ...REPLACEMENT_ABLATION_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
+    VANILLA_CODEMODE,
+    BEST_VALIDATED,
     ...K_ARMS,
   ].find((candidate) => candidate.id === id);
   if (arm === undefined) {
@@ -1169,6 +1350,19 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // SI suppresses the package's production search registration so its bench extension can own
   // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
   if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };
+  // SNORW/SMIN suppress production registration of the declared-but-unused tools; only these
+  // flags are written, so every other arm's layer stays byte-identical.
+  if (arm.id === PRODUCT_SEARCH_NO_REWRITE.id) return { features: { rewrite: false } };
+  if (arm.id === PRODUCT_SEARCH_MINIMAL.id) return { features: { search: false, rewrite: false } };
+  // Ablation arms: vanilla Pi plus one replacement. The layer pins search/rewrite off (both
+  // ship on) and exactly that one replacement, so the resolved config differs from the shipped
+  // defaults only by those three keys; every other arm's layer stays byte-identical.
+  if (REPLACEMENT_ABLATION_ARMS.some((candidate) => candidate.id === arm.id)) {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "replacement", replaceTools: [...(arm.integration?.replaceTools ?? [])] },
+    };
+  }
   // SC opts into the first-party CIE structural provider through the global bench layer; only
   // this arm writes `providers`, so every other arm's layer stays byte-identical. Selecting a
   // structural provider is a global/user choice — the project-layer tighten-only restriction on
@@ -1220,6 +1414,7 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // and its older config schema knows none of the new gate keys.
   if (arm.id === BASELINE_PRODUCT_SEARCH.id) return {};
   if (
+    arm.id === BEST_VALIDATED.id ||
     arm.id === PRODUCT_SEARCH.id ||
     arm.id === PRODUCT_SEARCH_ONLY.id ||
     arm.id === "QB" ||

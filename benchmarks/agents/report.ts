@@ -90,6 +90,15 @@ export interface ArmSummary {
   readonly totalCostUsd: number;
   /** Total cost over verified successes; null when there are zero successes. */
   readonly costPerVerifiedSuccessUsd: number | null;
+  /**
+   * S19 primary metric: host-reported quota summed over every attempt (failures included,
+   * like `totalCostUsd`) per verified success. Null — never zero — when quota is unreported
+   * on any cell or there are no successes; `quotaProvenance` carries reported/partial/unknown.
+   */
+  readonly quotaPerVerifiedSuccess: number | null;
+  /** Sum of reported quota over all cells; null when no cell reported quota. */
+  readonly totalQuota: number | null;
+  readonly quotaProvenance: "reported" | "partial" | "unknown";
   /** Partial-credit distribution, so a near miss is distinguishable from an empty answer. */
   readonly partialScore: PartialScoreSummary;
   /** T10 test-command counters summed over this arm's cells; absent on older records. */
@@ -717,6 +726,7 @@ export function buildReport(
         totalCostUsd: armCost,
         costPerVerifiedSuccessUsd:
           armOutcomes["verified-pass"] === 0 ? null : armCost / armOutcomes["verified-pass"],
+        ...quotaSummaryOf(armCells, armOutcomes["verified-pass"]),
         partialScore: partialScoreOf(armCells),
         ...(testCommands === undefined ? {} : { testCommands }),
         ...(autoTest === undefined ? {} : { autoTest }),
@@ -851,6 +861,18 @@ export function buildReport(
   };
 }
 
+function quotaSummaryOf(cells: readonly CellResult[], successes: number): Pick<ArmSummary, "quotaPerVerifiedSuccess" | "totalQuota" | "quotaProvenance"> {
+  const reported = cells.filter((c) => c.quota?.quotaUsd !== undefined);
+  if (reported.length === 0) return { quotaPerVerifiedSuccess: null, totalQuota: null, quotaProvenance: "unknown" };
+  const totalQuota = reported.reduce((sum, c) => sum + (c.quota?.quotaUsd ?? 0), 0);
+  const complete = reported.length === cells.length;
+  return {
+    totalQuota,
+    quotaPerVerifiedSuccess: complete && successes > 0 ? totalQuota / successes : null,
+    quotaProvenance: complete ? "reported" : "partial",
+  };
+}
+
 export function formatReportSummary(report: BenchmarkReport): string {
   if (report.arms.length === 0) {
     return "report: no cells";
@@ -861,7 +883,8 @@ export function formatReportSummary(report: BenchmarkReport): string {
         arm.costPerVerifiedSuccessUsd === null
           ? "$null"
           : `$${arm.costPerVerifiedSuccessUsd.toFixed(6)}`;
-      return `${arm.armId} ${arm.verifiedSuccesses}/${arm.cells} verified ${cost}/success`;
+      const quota = arm.quotaPerVerifiedSuccess === null ? "quota $null/success" : `quota ${arm.quotaPerVerifiedSuccess.toFixed(6)}/success`;
+      return `${arm.armId} ${arm.verifiedSuccesses}/${arm.cells} verified ${cost}/success ${quota} (${arm.quotaProvenance})`;
     })
     .join(", ");
   if (report.pairs.length === 0) {

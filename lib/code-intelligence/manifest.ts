@@ -100,7 +100,11 @@ type FactLookup =
 
 type MutationResult =
   | { readonly status: "stored"; readonly revision: number }
+  | { readonly status: "conflict"; readonly reason: string; readonly revision: number }
   | { readonly status: "invalid"; readonly reason: string };
+
+/** Default grace period for pruning unreferenced facts (F10): facts younger than this may be unpublished by another process. */
+export const DEFAULT_FACT_PRUNE_GRACE_MS = 60_000;
 
 type ManifestRead =
   | { readonly status: "found"; readonly manifest: WorktreeManifest }
@@ -115,10 +119,17 @@ type ManifestRevisionRead =
 export interface ManifestStore {
   close(): void;
   putFact(input: FactKey & { readonly payload: unknown }): FactResult;
+  /**
+   * Batched `putFact` (T19/S50): persists every valid input in ONE
+   * transaction, returning one result per input in order. Invalid inputs
+   * (bad key, unserializable or oversize payload) are reported per item and
+   * never abort the batch. Same upsert semantics as `putFact`.
+   */
+  putFactsBatch(inputs: readonly (FactKey & { readonly payload: unknown })[]): readonly FactResult[];
   getFact(key: FactKey): FactLookup;
   listFacts(filter?: { readonly contentHash?: string }): readonly BlobFact[];
   deleteFact(key: FactKey): { readonly status: "deleted"; readonly deleted: number } | { readonly status: "invalid"; readonly reason: string };
-  pruneUnreferencedFacts(): { readonly status: "pruned"; readonly deleted: number };
+  pruneUnreferencedFacts(options?: { readonly graceMs?: number }): { readonly status: "pruned"; readonly deleted: number };
   countFacts(): number;
   countManifests(): number;
   upsertFile(workspaceKey: string, entry: ManifestEntryInput): MutationResult;
@@ -126,7 +137,7 @@ export interface ManifestStore {
     workspaceKey: string,
     path: string,
   ): { readonly status: "removed"; readonly removed: boolean; readonly revision: number } | { readonly status: "not-found" } | { readonly status: "invalid"; readonly reason: string };
-  replaceManifest(workspaceKey: string, entries: readonly ManifestEntryInput[]): MutationResult;
+  replaceManifest(workspaceKey: string, entries: readonly ManifestEntryInput[], options?: { readonly expectedRevision?: number }): MutationResult;
   replaceManifestFromBytes(
     workspaceKey: string,
     files: ReadonlyMap<string, Uint8Array> | readonly { readonly path: string; readonly bytes: Uint8Array }[],
@@ -253,9 +264,19 @@ export function openManifestStore(options: ManifestStoreOptions): OpenManifestSt
       if (anyTable) return refuse("invalid-schema", "CIE tables exist without a schema version");
       db.exec("BEGIN IMMEDIATE");
       try {
-        db.exec(SCHEMA_SQL);
-        db.exec(`PRAGMA user_version = ${MANIFEST_SCHEMA_VERSION}`);
-        db.exec("COMMIT");
+        // Revalidate inside the write lock: a concurrent initializer may
+        // have created the schema while we waited for the lock (F09c).
+        const inside = readUserVersion(db);
+        if (inside === MANIFEST_SCHEMA_VERSION && hasSchema(db)) {
+          db.exec("COMMIT");
+        } else if (inside > MANIFEST_SCHEMA_VERSION) {
+          db.exec("ROLLBACK");
+          return refuse("unsupported-schema-version", `schema version ${inside} is newer than supported ${MANIFEST_SCHEMA_VERSION}; refusing to downgrade`);
+        } else {
+          db.exec(SCHEMA_SQL);
+          db.exec(`PRAGMA user_version = ${MANIFEST_SCHEMA_VERSION}`);
+          db.exec("COMMIT");
+        }
       } catch (e) {
         try { db.exec("ROLLBACK"); } catch { /* ignore */ }
         throw e;
@@ -380,10 +401,12 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
     }
     return Number(row.revision);
   };
-  const bump = (workspaceKey: string, revision: number): number => {
-    const next = revision + 1;
-    db.prepare("UPDATE manifests SET revision = ?, updated_at = ? WHERE workspace_key = ?").run(next, now(), workspaceKey);
-    return next;
+  const bump = (workspaceKey: string, _revision?: number): number => {
+    // Atomic relative increment: never overwrite a revision another writer
+    // (or trigger) published since any earlier read (F09b).
+    db.prepare("UPDATE manifests SET revision = revision + 1, updated_at = ? WHERE workspace_key = ?").run(now(), workspaceKey);
+    const row = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
+    return row === undefined ? 0 : Number(row.revision);
   };
 
   const rowToFact = (row: Record<string, unknown>): BlobFact => ({
@@ -395,6 +418,32 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
     createdAt: String(row.created_at),
   });
 
+  const insertFact = db.prepare(
+    `INSERT INTO blob_facts (content_hash, parser, parser_version, kind, payload_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(content_hash, parser, parser_version, kind) DO UPDATE SET payload_json = excluded.payload_json`,
+  );
+
+  type PreparedFact =
+    | { readonly status: "prepared"; readonly kind: string; readonly json: string; readonly createdAt: string }
+    | { readonly status: "invalid"; readonly reason: string };
+
+  const prepareFact = (input: FactKey & { readonly payload: unknown }): PreparedFact => {
+    const bad = validateFactKey(input);
+    if (bad) return { status: "invalid", reason: bad.reason };
+    let json: string | undefined;
+    try { json = JSON.stringify(input.payload); } catch { return { status: "invalid", reason: "unserializable-payload" }; }
+    if (json === undefined) return { status: "invalid", reason: "unserializable-payload" };
+    if (new TextEncoder().encode(json).byteLength > maxPayloadBytes) return { status: "invalid", reason: "payload-too-large" };
+    return { status: "prepared", kind: input.kind ?? DEFAULT_KIND, json, createdAt: now() };
+  };
+
+  const storedFact = (input: FactKey & { readonly payload: unknown }, kind: string, createdAt: string): BlobFact => {
+    const existing = db.prepare("SELECT created_at FROM blob_facts WHERE content_hash = ? AND parser = ? AND parser_version = ? AND kind = ?")
+      .get(input.contentHash, input.parser, input.parserVersion, kind) as Record<string, unknown> | undefined;
+    return { contentHash: input.contentHash, parser: input.parser, parserVersion: input.parserVersion, kind, payload: input.payload, createdAt: existing ? String(existing.created_at) : createdAt };
+  };
+
   const store: ManifestStore = {
     close() {
       if (closed) return;
@@ -404,27 +453,44 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
 
     putFact(input) {
       assertOpen();
-      const bad = validateFactKey(input);
-      if (bad) return { status: "invalid", reason: bad.reason };
-      let json: string | undefined;
-      try { json = JSON.stringify(input.payload); } catch { return { status: "invalid", reason: "unserializable-payload" }; }
-      if (json === undefined) return { status: "invalid", reason: "unserializable-payload" };
-      if (new TextEncoder().encode(json).byteLength > maxPayloadBytes) return { status: "invalid", reason: "payload-too-large" };
-      const kind = input.kind ?? DEFAULT_KIND;
-      const createdAt = now();
+      const prepared = prepareFact(input);
+      if (prepared.status !== "prepared") return prepared;
+      const { kind, json, createdAt } = prepared;
       withTx(() => {
-        db.prepare(
-          `INSERT INTO blob_facts (content_hash, parser, parser_version, kind, payload_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(content_hash, parser, parser_version, kind) DO UPDATE SET payload_json = excluded.payload_json`,
-        ).run(input.contentHash, input.parser, input.parserVersion, kind, json, createdAt);
+        insertFact.run(input.contentHash, input.parser, input.parserVersion, kind, json, createdAt);
       });
-      const existing = db.prepare("SELECT created_at FROM blob_facts WHERE content_hash = ? AND parser = ? AND parser_version = ? AND kind = ?")
-        .get(input.contentHash, input.parser, input.parserVersion, kind) as Record<string, unknown> | undefined;
-      return {
-        status: "stored",
-        fact: { contentHash: input.contentHash, parser: input.parser, parserVersion: input.parserVersion, kind, payload: input.payload, createdAt: existing ? String(existing.created_at) : createdAt },
-      };
+      return { status: "stored", fact: storedFact(input, kind, createdAt) };
+    },
+
+    putFactsBatch(inputs) {
+      assertOpen();
+      const results: FactResult[] = [];
+      const rows: { index: number; kind: string; json: string; createdAt: string }[] = [];
+      const createdAt = now();
+      inputs.forEach((input, index) => {
+        const prepared = prepareFact(input);
+        if (prepared.status !== "prepared") {
+          results[index] = prepared;
+        } else {
+          rows.push({ index, kind: prepared.kind, json: prepared.json, createdAt });
+          results[index] = { status: "stored", fact: { contentHash: input.contentHash, parser: input.parser, parserVersion: input.parserVersion, kind: prepared.kind, payload: input.payload, createdAt } };
+        }
+      });
+      if (rows.length > 0) {
+        withTx(() => {
+          for (const row of rows) {
+            const input = inputs[row.index]!;
+            insertFact.run(input.contentHash, input.parser, input.parserVersion, row.kind, row.json, row.createdAt);
+          }
+        });
+        // Match putFact: report the stored row's created_at (an upsert keeps
+        // the original row's timestamp on conflict).
+        for (const row of rows) {
+          const input = inputs[row.index]!;
+          results[row.index] = { status: "stored", fact: storedFact(input, row.kind, row.createdAt) };
+        }
+      }
+      return results;
     },
 
     getFact(key) {
@@ -460,13 +526,17 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
       return { status: "deleted", deleted: Number(r.changes) };
     },
 
-    pruneUnreferencedFacts() {
+    pruneUnreferencedFacts(options) {
       assertOpen();
+      const graceMs = options?.graceMs ?? DEFAULT_FACT_PRUNE_GRACE_MS;
+      const cutoff = new Date(Date.now() - Math.max(0, graceMs)).toISOString();
       let deleted = 0;
       withTx(() => {
+        // Conservative GC (F10): never delete facts younger than the grace
+        // period -- another process may have stored but not yet published them.
         const r = db.prepare(
-          "DELETE FROM blob_facts WHERE content_hash NOT IN (SELECT DISTINCT content_hash FROM manifest_entries)",
-        ).run();
+          "DELETE FROM blob_facts WHERE content_hash NOT IN (SELECT DISTINCT content_hash FROM manifest_entries) AND created_at <= ?",
+        ).run(cutoff);
         deleted = Number(r.changes);
       });
       return { status: "pruned", deleted };
@@ -504,44 +574,62 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
       assertOpen();
       if (!isValidWorkspaceKey(workspaceKey)) return { status: "invalid", reason: "invalid-workspace-key" };
       if (!validateWorkspaceRelativePath(path)) return { status: "invalid", reason: "invalid-path" };
-      const existing = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
-      if (existing === undefined) return { status: "not-found" };
       return withTx(() => {
+        // Read the revision inside the write transaction (F09b): reading it
+        // before BEGIN IMMEDIATE let two writers publish the same revision.
+        const existing = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
+        if (existing === undefined) return { status: "not-found" } as const;
         const r = db.prepare("DELETE FROM manifest_entries WHERE workspace_key = ? AND path = ?").run(workspaceKey, path);
         const removed = Number(r.changes) > 0;
-        const revision = removed ? bump(workspaceKey, Number(existing.revision)) : Number(existing.revision);
+        const revision = removed ? bump(workspaceKey) : Number(existing.revision);
         return { status: "removed" as const, removed, revision };
       });
     },
 
-    replaceManifest(workspaceKey, entries) {
+    replaceManifest(workspaceKey, entries, options) {
       assertOpen();
       if (!isValidWorkspaceKey(workspaceKey)) return { status: "invalid", reason: "invalid-workspace-key" };
       const bad = validateEntries(entries);
       if (bad) return { status: "invalid", reason: bad.reason };
-      const revision = withTx(() => {
+      const result = withTx((): MutationResult => {
         // No-op dedupe: an identical entry set (same path -> contentHash/sizeBytes)
         // keeps the stored revision and rewrites nothing, so a refresh of unchanged
         // files never churns other sessions' warm caches. Only real content/path/
         // size changes bump. (mtimeMs is deliberately not part of identity.)
         const existing = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
-        if (existing !== undefined) {
-          const stored = db.prepare("SELECT path, content_hash, size_bytes FROM manifest_entries WHERE workspace_key = ?").all(workspaceKey) as Record<string, unknown>[];
-          const byPath = new Map<string, { contentHash: string; sizeBytes: number | null }>();
-          for (const r of stored) byPath.set(String(r.path), { contentHash: String(r.content_hash), sizeBytes: r.size_bytes === null || r.size_bytes === undefined ? null : Number(r.size_bytes) });
-          const identical = byPath.size === entries.length && entries.every((e) => {
-            const prev = byPath.get(e.path);
-            return prev !== undefined && prev.contentHash === e.contentHash && prev.sizeBytes === (e.sizeBytes ?? null);
-          });
-          if (identical) return Number(existing.revision);
+        const currentRevision = existing === undefined ? 0 : Number(existing.revision);
+        // Optimistic concurrency (F09d): refuse to overwrite a manifest that
+        // moved since the caller's base revision.
+        if (options?.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
+          return { status: "conflict", reason: "revision-conflict", revision: currentRevision };
         }
-        const rev = bump(workspaceKey, ensureManifest(workspaceKey));
-        db.prepare("DELETE FROM manifest_entries WHERE workspace_key = ?").run(workspaceKey);
-        const ins = db.prepare("INSERT INTO manifest_entries (workspace_key, path, content_hash, size_bytes, mtime_ms) VALUES (?, ?, ?, ?, ?)");
-        for (const e of entries) ins.run(workspaceKey, e.path, e.contentHash, e.sizeBytes ?? null, e.mtimeMs ?? null);
-        return rev;
+        const stored = db.prepare("SELECT path, content_hash, size_bytes FROM manifest_entries WHERE workspace_key = ?").all(workspaceKey) as Record<string, unknown>[];
+        const byPath = new Map<string, { contentHash: string; sizeBytes: number | null }>();
+        for (const r of stored) byPath.set(String(r.path), { contentHash: String(r.content_hash), sizeBytes: r.size_bytes === null || r.size_bytes === undefined ? null : Number(r.size_bytes) });
+        const identical = existing !== undefined && byPath.size === entries.length && entries.every((e) => {
+          const prev = byPath.get(e.path);
+          return prev !== undefined && prev.contentHash === e.contentHash && prev.sizeBytes === (e.sizeBytes ?? null);
+        });
+        if (identical) return { status: "stored", revision: currentRevision };
+        ensureManifest(workspaceKey);
+        // Incremental update (F10): delete only removed paths, upsert only
+        // new/changed rows; unchanged rows are left untouched.
+        const newPaths = new Set(entries.map((e) => e.path));
+        const del = db.prepare("DELETE FROM manifest_entries WHERE workspace_key = ? AND path = ?");
+        for (const path of byPath.keys()) if (!newPaths.has(path)) del.run(workspaceKey, path);
+        const ins = db.prepare(
+          `INSERT INTO manifest_entries (workspace_key, path, content_hash, size_bytes, mtime_ms) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(workspace_key, path) DO UPDATE SET content_hash = excluded.content_hash, size_bytes = excluded.size_bytes, mtime_ms = excluded.mtime_ms`,
+        );
+        for (const e of entries) {
+          const prev = byPath.get(e.path);
+          if (prev !== undefined && prev.contentHash === e.contentHash && prev.sizeBytes === (e.sizeBytes ?? null)) continue;
+          ins.run(workspaceKey, e.path, e.contentHash, e.sizeBytes ?? null, e.mtimeMs ?? null);
+        }
+        const rev = bump(workspaceKey);
+        return { status: "stored", revision: rev };
       });
-      return { status: "stored", revision };
+      return result;
     },
 
     replaceManifestFromBytes(workspaceKey, files) {
@@ -553,22 +641,32 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
     readManifest(workspaceKey) {
       assertOpen();
       if (!isValidWorkspaceKey(workspaceKey)) return { status: "invalid", reason: "invalid-workspace-key" };
-      const row = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
-      if (row === undefined) return { status: "not-found" };
-      const rows = db.prepare("SELECT path, content_hash, size_bytes, mtime_ms FROM manifest_entries WHERE workspace_key = ? ORDER BY path").all(workspaceKey) as Record<string, unknown>[];
-      return {
-        status: "found",
-        manifest: {
-          workspaceKey,
-          revision: Number(row.revision),
-          entries: rows.map((r) => ({
-            path: String(r.path),
-            contentHash: String(r.content_hash),
-            sizeBytes: r.size_bytes === null || r.size_bytes === undefined ? null : Number(r.size_bytes),
-            mtimeMs: r.mtime_ms === null || r.mtime_ms === undefined ? null : Number(r.mtime_ms),
-          })),
-        },
-      };
+      // Consistent snapshot (F09a): revision + entries in one read transaction,
+      // so a concurrent publish cannot pair one revision with another's rows.
+      db.exec("BEGIN DEFERRED");
+      try {
+        const row = db.prepare("SELECT revision FROM manifests WHERE workspace_key = ?").get(workspaceKey) as Record<string, unknown> | undefined;
+        if (row === undefined) { db.exec("COMMIT"); return { status: "not-found" } as const; }
+        const rows = db.prepare("SELECT path, content_hash, size_bytes, mtime_ms FROM manifest_entries WHERE workspace_key = ? ORDER BY path").all(workspaceKey) as Record<string, unknown>[];
+        const result: ManifestRead = {
+          status: "found",
+          manifest: {
+            workspaceKey,
+            revision: Number(row.revision),
+            entries: rows.map((r) => ({
+              path: String(r.path),
+              contentHash: String(r.content_hash),
+              sizeBytes: r.size_bytes === null || r.size_bytes === undefined ? null : Number(r.size_bytes),
+              mtimeMs: r.mtime_ms === null || r.mtime_ms === undefined ? null : Number(r.mtime_ms),
+            })),
+          },
+        };
+        db.exec("COMMIT");
+        return result;
+      } catch (e) {
+        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw e;
+      }
     },
 
     readManifestRevision(workspaceKey) {

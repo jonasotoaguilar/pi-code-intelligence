@@ -185,14 +185,15 @@ test("prune deletes only unreferenced facts and only when explicitly called", (t
   store.removeFile("wt-1", "a.ts");
   assert.equal(store.countFacts(), 2);
 
-  assert.deepEqual(store.pruneUnreferencedFacts(), { status: "pruned", deleted: 2 });
+  // A freshly written fact is inside the F10 grace window, so pruning needs an explicit cutoff.
+  assert.deepEqual(store.pruneUnreferencedFacts({ graceMs: 0 }), { status: "pruned", deleted: 2 });
   assert.equal(store.countFacts(), 0);
 
   // Referenced facts survive pruning.
   store.putFact({ contentHash: HASH_A, parser: "p", parserVersion: "v1", payload: 1 });
   store.putFact({ contentHash: HASH_B, parser: "p", parserVersion: "v1", payload: 2 });
   store.upsertFile("wt-1", { path: "a.ts", contentHash: HASH_A });
-  assert.deepEqual(store.pruneUnreferencedFacts(), { status: "pruned", deleted: 1 });
+  assert.deepEqual(store.pruneUnreferencedFacts({ graceMs: 0 }), { status: "pruned", deleted: 1 });
   assert.equal(store.getFact({ contentHash: HASH_A, parser: "p", parserVersion: "v1" }).status, "found");
   assert.equal(store.getFact({ contentHash: HASH_B, parser: "p", parserVersion: "v1" }).status, "not-found");
 });

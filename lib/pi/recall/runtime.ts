@@ -26,6 +26,9 @@ import { resolveWorkspaceIdentity, workspaceIdFor } from "../../workspace/identi
 
 export const DEFAULT_RETENTION_DAYS = 7;
 
+/** Heartbeat lease for the session directory: refreshed at a third of its lifetime while open. */
+const SESSION_LEASE_TTL_MS = 15 * 60_000;
+
 export interface RecallRuntimePaths {
   root: string;
   database: string;
@@ -170,6 +173,7 @@ export async function openRecallRuntime(input: OpenRecallRuntimeInput): Promise<
   const sessions = createSessionBlobStore({
     root: paths.sessions,
     maxStoreBytes: input.config.output.maxStoreMiB * 1024 * 1024,
+    leaseTtlMs: SESSION_LEASE_TTL_MS,
   });
   const openedSession = sessions.open(scope);
   if (openedSession.status !== "opened") {
@@ -194,6 +198,14 @@ export async function openRecallRuntime(input: OpenRecallRuntimeInput): Promise<
     now: input.now,
   });
 
+  // Refresh the heartbeat lease while this session stays open, so another instance's sweep
+  // and purge always see this session as live. The first tick lands one interval after open;
+  // until then the marker-age path protects the directory exactly as before.
+  const heartbeatTimer = setInterval(() => {
+    sessions.heartbeat(scope);
+  }, SESSION_LEASE_TTL_MS / 3);
+  heartbeatTimer.unref?.();
+
   let closed = false;
   return {
     status: "opened",
@@ -213,8 +225,12 @@ export async function openRecallRuntime(input: OpenRecallRuntimeInput): Promise<
           return;
         }
         closed = true;
+        clearInterval(heartbeatTimer);
         if (!retainRaw) {
           sessions.purge(scope);
+        } else {
+          // Retention keeps the bytes, but this instance's lease ends with the session.
+          sessions.release(scope);
         }
         storage.close();
       },

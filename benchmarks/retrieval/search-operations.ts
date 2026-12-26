@@ -16,17 +16,17 @@ import { createRipgrepProvider } from "../../lib/providers/ripgrep.ts";
 import { resolveWorkspaceIdentity } from "../../lib/workspace/identity.ts";
 import { armAExtractions, runArmA } from "./arms.ts";
 import { QUERIES } from "./gold.ts";
-import { abstentionOutcome, estimateTokens, scoreQuery } from "./metrics.ts";
-import type { ArmOutput, GoldQuery, RetrievedItem } from "./types.ts";
+import { abstentionOutcome, deterministicArmA, estimateTokens, scoreQuery } from "./metrics.ts";
+import type { ArmOutput, RetrievedItem } from "./types.ts";
 
 /**
  * T5 offline evaluation (roadmap S2–S3): the gate-on typed `queries[]` operations surface
  * (`features.searchOperations`, T5a base) against query-first arm A on the existing Stage A
  * retrieval fixture. No model calls, no new harness: the product tool is composed exactly as
  * the retrieval arms compose their providers (CodeGraph structural lazy-index + ripgrep
- * textual), scored with the existing metrics, and arm A is the existing best-of-two-extraction
- * baseline (`runArmA` + `armAExtractions`, the same pick the Stage A runner reports) — it is
- * not a strawman. Selecting nothing here changes no retrieval benchmark behaviour.
+ * textual), scored with the existing metrics, and arm A is the deterministic identifier
+ * extraction (`runArmA` + `armAExtractions`, via `deterministicArmA`) — no gold-recall oracle
+ * cherry-picks the better extraction.
  *
  * Honest gaps are recorded, not smoothed over:
  * - Precision denominators are the returned items only; for no-gold q18 recall/precision have
@@ -291,22 +291,6 @@ export interface SearchOperationComparison {
   readonly note?: string;
 }
 
-/** Best-of-two-extraction arm A, mirroring the Stage A runner's pick. */
-function pickBestA(variants: readonly ArmOutput[], query: GoldQuery): ArmOutput {
-  const first = variants[0];
-  if (first === undefined) throw new Error("arm A produced no output");
-  if (query.gold.length === 0) {
-    return variants.reduce((best, v) => (v.items.length < best.items.length ? v : best), first);
-  }
-  let best = first;
-  let bestScore = scoreQuery(best.items, query.gold, BUDGET_TOKENS).ranges.recallAt10;
-  for (const variant of variants) {
-    const score = scoreQuery(variant.items, query.gold, BUDGET_TOKENS).ranges.recallAt10;
-    if (score > bestScore) { best = variant; bestScore = score; }
-  }
-  return best;
-}
-
 /** Run the six mappings (order: text-like first assertion not needed; symbol lazily indexes). */
 export async function evaluateSearchOperationsSix(root: string): Promise<readonly SearchOperationComparison[]> {
   const structural = createCodegraphProvider({
@@ -323,10 +307,10 @@ export async function evaluateSearchOperationsSix(root: string): Promise<readonl
       for (const extraction of armAExtractions(query.query)) {
         aVariants.push(await runArmA(root, extraction));
       }
-      const bestA = pickBestA(aVariants, query);
+      const deterministicA = deterministicArmA(aVariants);
       const { output, isError } = await executeOp(tool, root, kase.op, `t5-${kase.queryId}`);
       const opsScore = scoreQuery(output.items, query.gold, BUDGET_TOKENS);
-      const aScore = scoreQuery(bestA.items, query.gold, BUDGET_TOKENS);
+      const aScore = scoreQuery(deterministicA.items, query.gold, BUDGET_TOKENS);
       const goldKnown = query.gold.length > 0;
       results.push({
         queryId: query.id,
@@ -337,9 +321,9 @@ export async function evaluateSearchOperationsSix(root: string): Promise<readonl
         opsRangeRecall10: opsScore.ranges.recallAt10,
         opsRangePrecision10: opsScore.ranges.precisionAt10,
         opsAbstention: abstentionOutcome(query.expectAbstain, output.items.length),
-        aItems: bestA.items.length,
+        aItems: deterministicA.items.length,
         aRangeRecall10: aScore.ranges.recallAt10,
-        aAbstention: abstentionOutcome(query.expectAbstain, bestA.items.length),
+        aAbstention: abstentionOutcome(query.expectAbstain, deterministicA.items.length),
         ...(goldKnown && opsScore.ranges.recallAt10 === 0 && output.items.length > 0
           ? { note: "gap: op returned evidence outside every gold range (see roadmap Log)" }
           : goldKnown && output.items.length === 0

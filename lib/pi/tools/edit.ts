@@ -92,12 +92,7 @@ const OPERATION_ABORTED = "Operation aborted";
 export const EDIT_PROMPT_SNIPPET = "Edit with edit: `edits` applies typed items to one file";
 
 export const EDIT_PROMPT_GUIDELINES: readonly string[] = [
-  "Use `write` for a new whole file or full replacement; use `edit` for targeted changes in one " +
-    "file: `edit({path,edits:[{oldText,newText}]})`, lines `{range:{startLine,endLine},content}`, " +
-    "symbol `{symbol,part,content}`; combine items in one call (all resolve against the original " +
-    "file, overlaps refused). Literal repeats: per-text-item `replace_all:true` inside `edits[]`. " +
-    "Several/unknown files: use `rewrite`. Stale refusal (changed since read): use `read` to re-read " +
-    "the file and retry fresh.",
+  "Use `write` for new/whole file; `edit` targeted: `edit({path,edits:[{oldText,newText}]})`, lines `{range:{startLine,endLine},content}`, symbol `{symbol,part,content}` — one form/item, combined vs original (overlaps refused). `replace_all:true` per text item = all repeats. Many files: `rewrite`. Stale: `read`, retry.",
 ];
 
 /* Messages (existing style: `edit: ...; nothing was changed.`) */
@@ -241,47 +236,46 @@ export interface EditReplacementInput {
 
 const editItemSchema = Type.Object(
   {
-    oldText: Type.Optional(Type.String({ description: "Text item: exact text to replace." })),
-    newText: Type.Optional(Type.String({ description: "Text item: replacement text." })),
+    oldText: Type.Optional(Type.String()),
+    newText: Type.Optional(Type.String()),
     replace_all: Type.Optional(
       Type.Boolean({
-        description: "Text item only: replace every occurrence of oldText in the original file.",
+
       }),
     ),
     range: Type.Optional(
       Type.Object(
         {
-          startLine: Type.Integer({ minimum: 1, description: "1-based first line." }),
-          endLine: Type.Integer({ minimum: 1, description: "1-based last line (inclusive)." }),
+          startLine: Type.Integer({ minimum: 1 }),
+          endLine: Type.Integer({ minimum: 1 }),
         },
-        { description: "Lines item: 1-based inclusive lines to replace with content." },
+
       ),
     ),
     content: Type.Optional(
       Type.String({
-        description:
-          'Lines/symbol item: replacement or inserted text. "" deletes the selected lines/definition.',
+        description: 'Lines/symbol; "" deletes.',
       }),
     ),
-    symbol: Type.Optional(Type.String({ minLength: 1, description: "Symbol item: symbol name." })),
+    symbol: Type.Optional(Type.String({ minLength: 1 })),
     part: Type.Optional(
       Type.String({
-        description: 'Symbol item (required with symbol): "definition", "before" or "after".',
+        description: '"definition"|"before"|"after".',
       }),
     ),
   },
-  { description: "Exactly one of: text {oldText,newText,replace_all?}, lines {range,content}, symbol {symbol,part,content}." },
+  { description: "Exactly one: text {oldText,newText,replace_all?} | lines {range,content} | symbol {symbol,part,content}." },
 );
 
 const editObject = Type.Object({
   path: Type.String({
     minLength: 1,
-    description: "The one file this call edits, resolved as the host resolves paths.",
+    description: "File to edit (host path resolution)." 
   }),
   edits: Type.Array(editItemSchema, {
     minItems: 1,
     description:
-      "Non-empty typed items (text/lines/symbol), all resolved against the original file before one write; overlaps are refused.",
+      "Non-empty text/lines/symbol items vs original file; overlaps refused.",
   }),
 });
 
@@ -630,12 +624,13 @@ async function refreshSnapshot(
   displayPath: string,
   cwd: string,
   finalBytes?: Uint8Array,
+  generation?: number,
 ): Promise<void> {
   if (snapshots === undefined) return;
   const absolutePath = resolveEditPath(displayPath, cwd);
   try {
     if (finalBytes !== undefined) {
-      snapshots.record(absolutePath, finalBytes);
+      snapshots.record(absolutePath, finalBytes, undefined, generation);
       return;
     }
     const current = await readBytesBounded(absolutePath, READ_SNAPSHOT_MAX_BYTES);
@@ -643,7 +638,7 @@ async function refreshSnapshot(
       snapshots.forget(absolutePath);
       return;
     }
-    snapshots.record(absolutePath, current);
+    snapshots.record(absolutePath, current, undefined, generation);
   } catch {
     try {
       snapshots.forget(absolutePath);
@@ -919,6 +914,9 @@ async function executeOwned(
   ctx: unknown,
 ): Promise<{ text: string; detailsList: readonly EditItemDetails[] }> {
   const absolutePath = resolveEditPath(path, cwd);
+  // F15: capture the snapshot generation this edit started in, before any await;
+  // a clear meanwhile advances it and the post-write snapshot record drops.
+  const snapshotGeneration = typeof snapshots?.generation === "function" ? snapshots.generation() : undefined;
   const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
   const writeFile =
     io?.writeFile ?? ((file: string, content: string, _encoding: "utf-8") => writeFileAtomically(file, content));
@@ -940,6 +938,19 @@ async function executeOwned(
     throwIfAborted();
     const rawBytes = await readFile(absolutePath);
     throwIfAborted();
+    // File identity (dev/ino/size/mtime) of the bytes just read, re-verified
+    // immediately before the write below (F13 TOCTOU): the in-memory mutation
+    // queue coordinates only this process's edits, never an external writer
+    // landing between validation and the atomic write.
+    const fileIdentityOf = async (): Promise<string | undefined> => {
+      try {
+        const info = await fsStat(absolutePath);
+        return `${String(info.dev)}:${String(info.ino)}:${String(info.size)}:${String(info.mtimeMs)}`;
+      } catch {
+        return undefined;
+      }
+    };
+    const identityAtRead = await fileIdentityOf();
     if (snapshots !== undefined && snapshots.isStale(absolutePath, rawBytes)) {
       throw new Error(readSnapshotStaleMessage(path));
     }
@@ -964,9 +975,14 @@ async function executeOwned(
     const freshBytes = await readFile(absolutePath);
     if (!freshBytes.equals(rawBytes)) throw new Error(editChangedMessage(path));
     throwIfAborted();
+    const identityNow = await fileIdentityOf();
+    if (identityAtRead !== undefined && identityNow !== undefined && identityNow !== identityAtRead) {
+      throw new Error(editChangedMessage(path));
+    }
+    throwIfAborted();
     const finalContent = bom + finalText;
     await writeFile(absolutePath, finalContent, "utf-8");
-    await refreshSnapshot(snapshots, path, cwd, Buffer.from(finalContent, "utf-8"));
+    await refreshSnapshot(snapshots, path, cwd, Buffer.from(finalContent, "utf-8"), snapshotGeneration);
     return { text: finalContent, detailsList };
   });
 }
@@ -1124,6 +1140,9 @@ export function createEditReplacementTool(
   deps: EditReplacementDeps = {},
 ): ToolDefinition<typeof EditReplacementInputSchema, EditReplacementDetails> {
   const execute: EditExecute = async (toolCallId, params, signal, onUpdate, ctx) => {
+    // F15: capture the snapshot generation this edit started in, before any await;
+    // the delegated branch's post-host snapshot refresh drops if a clear intervenes.
+    const snapshotGeneration = typeof deps.snapshots?.generation === "function" ? deps.snapshots.generation() : undefined;
     const cwd = cwdOf(ctx) ?? process.cwd();
     const { path, items } = validateInput(params);
     const allText = items.every((item) => item.kind === "text");
@@ -1146,7 +1165,7 @@ export function createEditReplacementTool(
       )) as EditExecuteResult;
       if (result === undefined || result === null || typeof result !== "object") return result;
       if ((result as { isError?: unknown }).isError !== true) {
-        await refreshSnapshot(deps.snapshots, path, cwd);
+        await refreshSnapshot(deps.snapshots, path, cwd, undefined, snapshotGeneration);
       }
       const summary = await autoTestSummaryFor(
         deps,

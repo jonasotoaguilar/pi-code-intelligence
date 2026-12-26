@@ -25,7 +25,7 @@
  */
 
 import { constants as fsConstants } from "node:fs";
-import { access as fsAccess, readFile } from "node:fs/promises";
+import { access as fsAccess, open as fsOpen, readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve as resolvePath } from "node:path";
 
 import {
@@ -103,7 +103,7 @@ export const READ_KEY_PARAMETER_DESCRIPTION = 'JSON Pointer (`""` = whole docume
 export const READ_SYMBOL_PARAMETER_DESCRIPTION = "Symbol whose definition range to return.";
 
 export const READ_READS_PARAMETER_DESCRIPTION =
-  "Same-file `reads` items (omit for whole file): range, `outline:true`, `symbol`, `key` or `section` — one nonempty form per item; forms/examples in guidelines.";
+  "Same-file `reads` ops (omit=whole file): range, `outline:true`, `symbol`, `key`, `section`; one form/item.";
 
 export const READ_OUTLINE_PARAMETER_DESCRIPTION =
   "List this file's symbols without reading its contents; single-file only.";
@@ -112,7 +112,7 @@ export const READ_OUTLINE_PARAMETER_DESCRIPTION =
  * S11: the `<tools>` section is built from `promptSnippet` alone and a replacement inherits nothing
  * from the built-in it superseded, so both fields are declared here, not inherited.
  */
-export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range, `outline`, `symbol`, `key` or `section` per item)";
+export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range/`outline`/`symbol`/`key`/`section`)";
 
 /**
  * One short bullet naming the tool (S7); the host's own rule is restated, not dropped. The second
@@ -124,9 +124,9 @@ export const READ_PROMPT_SNIPPET = "Read with read: `reads` (range, `outline`, `
  */
 export const READ_PROMPT_GUIDELINES: readonly string[] = [
   "Use read instead of cat or sed.",
-  "Read only missing ranges; shown lines count as read. Whole file: `read({path})`; big/unknown file: `read({path:\"big.ts\",reads:[{outline:true}]})` first; " +
-    "several parts of one file: `read({path,reads:[{offset:10,limit:20},{offset:40,limit:5}]})` (max 10 items / 51200 bytes); " +
-    "one form per item: `section` (heading), `key` (JSON Pointer), `symbol` (definition, needs the structural graph); repeat items for several selectors. Different files: parallel separate `read({path,...})` calls (one per file) or one Codemode script; never cross-file `reads[]`.",
+  "Read missing ranges only. Whole: `read({path})`; big/unknown: `read({path:\"big.ts\",reads:[{outline:true}]})`; " +
+    "parts of one file: `read({path,reads:[{offset:10,limit:20},{offset:40,limit:5}]})` (max 10 items / 51200 bytes); " +
+    "one form per item: `section` (heading), `key` (JSON Pointer), `symbol` (definition, needs the structural graph); repeat for several selectors. Other files: parallel separate `read({path,...})` calls (one per file) or one Codemode script; never cross-file `reads[]`.",
 ];
 
 /** Items one batch may name; more is a split call, stated instead of silently cut. */
@@ -1259,6 +1259,55 @@ interface ElisionCandidate {
   readonly effectiveEnd?: number;
 }
 
+/** Hard byte cap for the elision freshness re-read (F13 bounded reads). */
+export const ELISION_FRESHNESS_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Reads, through a descriptor, only the text through `maxLine` (the furthest
+ * line any elision candidate needs) and never more than
+ * {@link ELISION_FRESHNESS_MAX_BYTES}. Returns `undefined` when the file is
+ * not a regular file, cannot be read, or the needed lines lie past the cap —
+ * in every such case freshness is unproven and the caller must not elide.
+ */
+async function readTextThroughLine(path: string, maxLine: number): Promise<string | undefined> {
+  let handle;
+  try {
+    handle = await fsOpen(path, "r");
+  } catch {
+    return undefined;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return undefined;
+    const chunks: Buffer[] = [];
+    let bytesRead = 0;
+    let newlines = 0;
+    while (newlines < maxLine) {
+      if (bytesRead >= ELISION_FRESHNESS_MAX_BYTES) return undefined;
+      const want = Math.min(64 * 1024, ELISION_FRESHNESS_MAX_BYTES - bytesRead);
+      const buffer = Buffer.alloc(want);
+      const { bytesRead: n } = await handle.read(buffer, 0, want, null);
+      if (n === 0) break;
+      bytesRead += n;
+      const chunk = buffer.subarray(0, n);
+      for (let i = chunk.indexOf(0x0a); i !== -1; i = chunk.indexOf(0x0a, i + 1)) newlines += 1;
+      chunks.push(chunk);
+    }
+    const all = Buffer.concat(chunks);
+    if (newlines < maxLine) return all.toString("utf8");
+    let seen = 0;
+    for (let i = all.indexOf(0x0a); i !== -1; i = all.indexOf(0x0a, i + 1)) {
+      seen += 1;
+      if (seen === maxLine) return all.subarray(0, i + 1).toString("utf8");
+    }
+    return all.toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 /**
  * The plain-read text with whole already-delivered blocks elided (S9–S10), or `undefined` when
  * nothing may be elided — in which case the caller returns the host result untouched, byte for
@@ -1344,10 +1393,13 @@ async function elidedDeliveredText(
   if (candidates.length === 0) {
     return undefined;
   }
-  let currentText: string;
-  try {
-    currentText = await readFile(absolute, "utf8");
-  } catch {
+  // Bounded freshness read: only the lines up to the furthest candidate are
+  // needed to prove (or refute) freshness, and the byte count is capped. When
+  // that bounded read cannot reach the furthest candidate line, freshness is
+  // unproven and the caller falls back to delivering the host text untouched.
+  const maxCandidateLine = Math.max(...candidates.map((c) => c.block.endLine));
+  const currentText = await readTextThroughLine(absolute, maxCandidateLine);
+  if (currentText === undefined) {
     return undefined;
   }
   const fileLines = splitDeliveredLines(currentText);
@@ -1435,7 +1487,7 @@ async function elidedDeliveredText(
  */
 async function recordReadEvidence(
   deps: ReadReplacementDeps,
-  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown; readonly toolCallId?: string },
+  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown; readonly toolCallId?: string; readonly generation?: number },
   text: string,
 ): Promise<void> {
   const evidence = deps.evidence;
@@ -1487,6 +1539,7 @@ async function recordReadEvidence(
       // This result is being delivered to the session now; the claim is the bounded
       // ADR-0010 one (provable in a transcript), never proof the model retained it.
       observedInTranscript: true,
+      ...(call.generation === undefined ? {} : { generation: call.generation }),
     });
   } catch {
     // Evidence recording is additive: a failure never changes the read result.
@@ -1948,6 +2001,10 @@ export function createReadReplacementTool(
     /** Annotation/elision/evidence stay active for every single-file operation (S13). */
     annotate: boolean,
   ): Promise<ReadOutcome> {
+    // F15: capture the generations this read started in, before any await below;
+    // a clear meanwhile advances them and the snapshot/evidence writes drop.
+    const snapshotGeneration = typeof deps.snapshots?.generation === "function" ? deps.snapshots.generation() : undefined;
+    const evidenceGeneration = typeof deps.evidence?.generation === "function" ? deps.evidence.generation() : undefined;
     const selector = selectorOf(params);
     if (selector.status === "rejected") {
       throw new Error(selector.message);
@@ -2062,7 +2119,7 @@ export function createReadReplacementTool(
         if (!failed) {
           if (capture.complete && !capture.overCap) {
             try {
-              deps.snapshots.record(params.path, capturedBytes(capture), cwd);
+              deps.snapshots.record(params.path, capturedBytes(capture), cwd, snapshotGeneration);
             } catch {
               // A snapshot failure never changes the read result.
             }
@@ -2122,7 +2179,7 @@ export function createReadReplacementTool(
         deps.evidence !== undefined &&
         (native as { isError?: unknown }).isError !== true
       ) {
-        await recordReadEvidence(deps, { path: params.path, offset: params.offset, ctx, toolCallId }, text);
+        await recordReadEvidence(deps, { path: params.path, offset: params.offset, ctx, toolCallId, generation: evidenceGeneration }, text);
       }
       const visibleText = elided ?? text;
       const composedText = outlineFooter === undefined ? visibleText : `${visibleText}\n\n${outlineFooter}`;

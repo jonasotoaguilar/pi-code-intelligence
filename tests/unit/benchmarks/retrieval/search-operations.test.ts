@@ -57,9 +57,9 @@ test("gate-on serialized schema/description bytes are measured exactly", () => {
   // Actual JSON of the registered tool parameters + description, UTF-8 bytes.
   // T6a measured: multi-item (1-8) gate-on surface; gate-off bytes unchanged.
   assert.deepEqual(SEARCH_OPERATION_SCHEMA_BYTES, {
-    gateOffSchemaBytes: 1959,
+    gateOffSchemaBytes: 1498,
     gateOnSchemaBytes: 2447,
-    gateOffDescriptionBytes: 1442,
+    gateOffDescriptionBytes: 1012,
     gateOnDescriptionBytes: 802,
     // T6b outputSchema: gate-off ExploreResult 2720B; gate-on canonical v1 2697B.
     gateOffOutputSchemaBytes: 2720,
@@ -67,11 +67,11 @@ test("gate-on serialized schema/description bytes are measured exactly", () => {
   });
   assert.equal(
     SEARCH_OPERATION_SCHEMA_BYTES.gateOnSchemaBytes - SEARCH_OPERATION_SCHEMA_BYTES.gateOffSchemaBytes,
-    488,
+    949,
   );
   assert.equal(
     SEARCH_OPERATION_SCHEMA_BYTES.gateOnDescriptionBytes - SEARCH_OPERATION_SCHEMA_BYTES.gateOffDescriptionBytes,
-    -640,
+    -210,
   );
 });
 

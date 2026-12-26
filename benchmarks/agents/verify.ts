@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { createCommandRunner } from "../../lib/providers/exec.ts";
 import { assertTempPath } from "../retrieval/fixture.ts";
-import { namedFiles, probePartialScore, scoreFileSet, type SetScore } from "./score.ts";
+import { namedFiles, probePartialScoreWithSource, scoreFileSet, type SetScore } from "./score.ts";
 import { FIXTURE_DIR } from "./workspace.ts";
 import type { AgentTask, VerifierResult } from "./types.ts";
 
@@ -66,8 +66,14 @@ function listFiles(directory: string, prefix = ""): string[] {
   return files.sort();
 }
 
+/** `editable` may spell a path with or without a leading `./`; both name the same file. */
+function isEditable(writes: readonly string[], path: string): boolean {
+  const normalize = (value: string): string => value.replace(/^\.\//, "");
+  return writes.some((write) => normalize(write) === normalize(path));
+}
+
 /** Byte comparison of the task's protected fixture paths; an empty list means untouched. */
-function protectedPathChanges(
+export function protectedPathChanges(
   fixtureDir: string,
   worktree: string,
   paths: readonly string[],
@@ -102,7 +108,7 @@ function protectedPathChanges(
         // "." + "/" + file must compare against the same string a task writes in `editable`.
         const base = relativePath === "." ? "" : relativePath.endsWith("/") ? relativePath : `${relativePath}/`;
         const changed = `${base}${file}`;
-        if (writes.includes(changed)) {
+        if (isEditable(writes, changed)) {
           continue;
         }
         if (!readFileSync(join(expected, file)).equals(readFileSync(join(actual, file)))) {
@@ -111,7 +117,8 @@ function protectedPathChanges(
       }
       continue;
     }
-    if (!readFileSync(expected).equals(readFileSync(actual))) {
+    // The `editable` exemption applies to single protected files too, not only inside directories.
+    if (!isEditable(writes, relativePath) && !readFileSync(expected).equals(readFileSync(actual))) {
       changes.push(`protected path changed: ${relativePath}`);
     }
   }
@@ -186,10 +193,12 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
   // Partial credit: the probe decides pass or fail, and this reports how near a failing answer came.
   // An 18-of-20 answer and an empty one both fail, and they are not the same result.
   const score = partialCredit(options.task, options.worktree);
-  const partialScore =
-    score !== undefined
-      ? score.recall
-      : probePartialScore(output, options.task.verifier.editable ?? []);
+  const tagged = score === undefined
+    ? probePartialScoreWithSource(output, options.task.verifier.editable ?? [])
+    : undefined;
+  const partialScore = score !== undefined ? score.recall : tagged?.score;
+  const partialScoreSource =
+    score !== undefined ? "gold-file-set" : tagged?.source;
   const failures = [...protectedChanges, ...parseProbeFailures(output, exitCode)];
   return {
     passed: exitCode === 0 && protectedChanges.length === 0,
@@ -199,6 +208,7 @@ export async function verifyTask(options: VerifyOptions): Promise<VerifierResult
     output: tail(output),
     ...(score === undefined ? {} : { score }),
     ...(partialScore === undefined ? {} : { partialScore }),
+    ...(partialScoreSource === undefined ? {} : { partialScoreSource }),
   };
 }
 

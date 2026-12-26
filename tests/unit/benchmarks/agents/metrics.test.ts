@@ -399,9 +399,9 @@ test("tool result summaries record each result's text bytes and a 16-hex sha256 
   ]);
   const hash = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
   assert.deepEqual(results, [
-    { tool: "read", bytes: Buffer.byteLength(first, "utf8"), hash: hash(first) },
-    { tool: "bash", bytes: Buffer.byteLength(second, "utf8"), hash: hash(second) },
-    { tool: "grep", bytes: 0, hash: hash("") },
+    { tool: "read", bytes: Buffer.byteLength(first, "utf8"), hash: hash(first), nested: false },
+    { tool: "bash", bytes: Buffer.byteLength(second, "utf8"), hash: hash(second), nested: false },
+    { tool: "grep", bytes: 0, hash: hash(""), nested: false },
   ]);
 });
 

@@ -6,6 +6,7 @@ import type {
   ArgumentCounts,
   ArgumentSelector,
   CellMetrics,
+  ContextGrowth,
   CostSource,
   ObservedRecord,
   PreMutationMetrics,
@@ -31,7 +32,13 @@ import type {
  * here rather than captured separately.
  *
  * The reported wall time is the prompt-to-settle window plus the index preparation the cell paid
- * for before that window opened, which is also kept as its own field.
+ * for before that window opened, which is also kept as its own field. Decomposition (never sum
+ * `wallTimeMs` + `indexPrepMs`): `wallTimeMs = activeWallTimeMs + indexPrepMs`.
+ *
+ * Per-request prompt sizes (`input + cacheRead + cacheWrite`, the cache semantics documented on
+ * `cacheHitRatio`) are kept as `contextGrowth`; a cell with no reported usage records nothing.
+ * Delivered tool results repeating an already-delivered identical text (same hash in
+ * `summarizeToolResults`) are counted as `repeatedResultCount`.
  *
  * When a mutation first succeeds, a snapshot of the spend at that call's decision point is kept as
  * `preMutation`: calls started before it, non-mutation result bytes shown before it, and the
@@ -134,6 +141,7 @@ export function zeroArgumentCounts(): ArgumentCounts {
 }
 
 /** The array a batched call passed, when it passed a non-empty one. */
+
 function arrayArgument(args: unknown, key: string): readonly unknown[] {
   const object = objectAt(args);
   const value = object === undefined ? undefined : object[key];
@@ -145,6 +153,201 @@ function arrayArgument(args: unknown, key: string): readonly unknown[] {
  * (`cat`, `sed`, `grep`, `python`, `cd`). A compound command therefore counts by its first program,
  * which is what makes the habit visible without guessing at intent.
  */
+/** Programs that rewrite files on their own, so running one is a mutation signal. `sed` is special
+ * (`sed -i` mutates, plain `sed` is a read habit) and is handled beside the set. */
+const MUTATION_PROGRAMS = new Set([
+  "tee",
+  "patch",
+  "rm",
+  "mv",
+  "cp",
+  "touch",
+  "mkdir",
+  "rmdir",
+  "truncate",
+  "install",
+  "chmod",
+  "chown",
+  "ln",
+]);
+
+/** Programs that run an arbitrary script; their intent cannot be read from the command line. */
+const SCRIPT_PROGRAMS = new Set(["python", "python3", "node", "perl", "ruby", "deno", "bun", "osascript"]);
+
+const NON_EXECUTING_SCRIPT = /(^|\s)(--version|-v|-V|--help|-h)(\s|$)/;
+const NON_MUTATING_SCRIPT = /(^|\s)(--test|-m\s+(?:pytest|unittest))(?=\s|$)/;
+
+/** One shell segment, split on unquoted `;`, newline, `&&`, `||`, single `&` and pipes. */
+function splitShellSegments(command: string): { readonly segments: readonly string[]; readonly balanced: boolean } {
+  const segments: string[] = [];
+  let current = "";
+  let quote: string | undefined;
+  let escaped = false;
+  const push = (): void => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) {
+      segments.push(trimmed);
+    }
+    current = "";
+  };
+  for (let index = 0; index < command.length; index += 1) {
+    const character = command[index] ?? "";
+    if (escaped) {
+      current += character;
+      escaped = false;
+      continue;
+    }
+    if (character === "\\" && quote !== "'") {
+      current += character;
+      escaped = true;
+      continue;
+    }
+    if (quote !== undefined) {
+      current += character;
+      if (character === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (character === "'" || character === '"' || character === "`") {
+      quote = character;
+      current += character;
+      continue;
+    }
+    if (character === ";" || character === "\n") {
+      push();
+      continue;
+    }
+    if (character === "&") {
+      const previous = command[index - 1];
+      const next = command[index + 1];
+      // `2>&1` and `&>` are redirections, not separators.
+      if (previous === ">" || next === ">") {
+        current += character;
+        continue;
+      }
+      push();
+      if (next === "&") {
+        index += 1;
+      }
+      continue;
+    }
+    if (character === "|") {
+      const next = command[index + 1];
+      push();
+      if (next === "|" || next === "&") {
+        index += 1;
+      }
+      continue;
+    }
+    if (character === "(" || character === ")") {
+      push();
+      continue;
+    }
+    current += character;
+  }
+  push();
+  return { segments, balanced: quote === undefined && !escaped };
+}
+
+/** The program word of a segment, skipping env assignments and transparent wrappers. */
+function segmentProgram(segment: string): string | undefined {
+  const tokens = segment.trim().split(/\s+/);
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index] ?? "";
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+      index += 1;
+      continue;
+    }
+    if (token === "env" || token === "sudo" || token === "command" || token === "time" || token === "nohup") {
+      index += 1;
+      continue;
+    }
+    if (token === "timeout" && tokens[index + 1] !== undefined) {
+      index += 2;
+      continue;
+    }
+    break;
+  }
+  const word = tokens[index];
+  if (word === undefined || word.length === 0) {
+    return undefined;
+  }
+  const unquoted = word.replace(/^['"]|['"]$/g, "");
+  const normalized = unquoted.replaceAll("\\", "/");
+  return normalized.slice(normalized.lastIndexOf("/") + 1) || normalized;
+}
+
+function segmentMutates(program: string, segment: string): boolean {
+  if (program === "sed") {
+    return /(^|\s)(-i|--in-place)/.test(segment);
+  }
+  if (MUTATION_PROGRAMS.has(program)) {
+    return true;
+  }
+  if (program === "git") {
+    return /(^|\s)(apply|restore|checkout|reset|stash|rm|mv)(\s|$)/.test(segment);
+  }
+  // A redirect that writes a repository-relative target is a mutation; `/dev/null` and temp files are not.
+  const redirect = /(^|[^<>])(>>?)\s*([^\s;&|]+)/.exec(segment);
+  const target = redirect?.[3];
+  if (target !== undefined && target.length > 0 && !target.startsWith("/dev/") && !target.startsWith("/tmp/")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * What a bash command is made of, conservatively.
+ *
+ * The shell habit is per segment, not per line: `cd repo && rg x` is a discovery call, `rg x | head`
+ * too, and `sed -i` is a mutation rather than a read. Anything whose intent cannot be read from the
+ * command line (an inline script, a heredoc, an unterminated quote) is marked opaque instead of being
+ * guessed into a bucket.
+ */
+export interface ShellSegmentAnalysis {
+  readonly segments: readonly string[];
+  readonly programs: Readonly<Record<string, number>>;
+  readonly opaque: boolean;
+  /** A definite mutation signal: `sed -i`, `tee`, `patch`, a file redirect, a mutating git verb. */
+  readonly mutation: boolean;
+  /** An opaque script that could write anything, so it is never counted as a landed mutation. */
+  readonly possibleMutation: boolean;
+  readonly discovery: boolean;
+}
+
+export function analyzeShellCommand(command: string): ShellSegmentAnalysis {
+  const split = splitShellSegments(command);
+  const programs: Record<string, number> = {};
+  let opaque = !split.balanced || command.includes("$(");
+  let mutation = false;
+  let possibleMutation = false;
+  let discovery = false;
+  for (const segment of split.segments) {
+    const program = segmentProgram(segment);
+    if (program === undefined) {
+      continue;
+    }
+    programs[program] = (programs[program] ?? 0) + 1;
+    const mutates = segmentMutates(program, segment);
+    if (mutates) {
+      mutation = true;
+    }
+    if (SCRIPT_PROGRAMS.has(program)) {
+      if (!NON_EXECUTING_SCRIPT.test(segment)) {
+        opaque = true;
+        if (!NON_MUTATING_SCRIPT.test(segment)) {
+          possibleMutation = true;
+        }
+      }
+    }
+    if (BASH_DISCOVERY_TOKENS.includes(program) && !(program === "sed" && mutates)) {
+      discovery = true;
+    }
+  }
+  return { segments: split.segments, programs, opaque, mutation, possibleMutation, discovery };
+}
 /** A `cd` shell command word anywhere in a command line (start, after a separator or a preamble). */
 const CD_COMMAND = /(^|[\s;&|(])cd(\s|$)/;
 
@@ -200,28 +403,11 @@ function tokenUsageOf(usage: UsageAccumulator): TokenUsage {
     cacheWrite: usage.cacheWrite,
     reasoning: usage.reasoningReported ? usage.reasoning : undefined,
     total: usage.total,
-    costUsd: usage.reported ? usage.cost : undefined,
+    costUsd: usage.costReported ? usage.cost : undefined,
   };
 }
 
 function costSourceOf(usage: UsageAccumulator): CostSource {
-  return usage.reported
-    ? usage.costFromProvider
-      ? "provider-billed"
-      : "catalog-estimate"
-    : "unreported";
-}
-
-/**
- * The pre-mutation snapshot's usage/cost view. Unlike whole-run totals — whose legacy mapping
- * reports `0` once any tokens were reported — a snapshot with token counts but no reported cost
- * total keeps the cost absent and `unreported` instead of manufacturing an estimated zero.
- */
-function preMutationUsageOf(usage: UsageAccumulator): TokenUsage {
-  return { ...tokenUsageOf(usage), costUsd: usage.costReported ? usage.cost : undefined };
-}
-
-function preMutationCostSourceOf(usage: UsageAccumulator): CostSource {
   if (!usage.costReported) {
     return "unreported";
   }
@@ -233,12 +419,25 @@ function preMutationCostSourceOf(usage: UsageAccumulator): CostSource {
  * no report that nothing changed. An applied `rewrite` says so in its structured outcome; a
  * preview (structured outcome or an unapplied scope/text form) mutated nothing.
  */
+/**
+ * Whether a finalized tool result is a mutation that landed: a mutation tool or a bash command that
+ * rewrites files, not an error, and no report that nothing changed. An applied `rewrite` says so in
+ * its structured outcome; a preview (structured outcome or an unapplied scope/text form) mutated
+ * nothing.
+ */
 function landedMutation(record: Record<string, unknown>, startArgs: unknown): boolean {
   const toolName = stringAt(record["toolName"]);
-  if (toolName === undefined || !MUTATION_TOOL_NAMES.includes(toolName)) {
+  if (toolName === undefined) {
     return false;
   }
   if (record["isError"] === true) {
+    return false;
+  }
+  if (toolName === "bash") {
+    const command = stringAt(objectAt(startArgs)?.["command"]);
+    return command !== undefined && analyzeShellCommand(command).mutation;
+  }
+  if (!MUTATION_TOOL_NAMES.includes(toolName)) {
     return false;
   }
   const result = objectAt(record["result"]);
@@ -284,9 +483,44 @@ export function summarizeToolResults(records: readonly ObservedRecord[]): readon
     const text = contentText(result?.["content"]);
     const bytes = Buffer.byteLength(text, "utf8");
     const hash = createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
-    summaries.push({ tool, bytes, hash });
+    const nested = stringAt(observed.record["parentToolCallId"]) !== undefined;
+    const structured = result?.["structuredContent"];
+    const structuredBytes =
+      structured === undefined ? undefined : Buffer.byteLength(JSON.stringify(structured), "utf8");
+    summaries.push({
+      tool,
+      bytes,
+      hash,
+      nested,
+      ...(structuredBytes === undefined ? {} : { structuredBytes }),
+    });
   }
   return summaries;
+}
+
+/**
+ * Results repeating an already-delivered identical text: every summary after the first with a
+ * given hash (RESULTS, not distinct hashes), so 3 identical deliveries count 2 repeats.
+ */
+export function countRepeatedResults(summaries: readonly ToolResultSummary[]): number {
+  const seen = new Set<string>();
+  let repeated = 0;
+  for (const summary of summaries) {
+    if (seen.has(summary.hash)) repeated += 1;
+    else seen.add(summary.hash);
+  }
+  return repeated;
+}
+
+/** Prompt tokens of one reported usage record, or undefined when it reports no token counts at all (mirrors `accumulate`). */
+function promptTokensOf(usage: Record<string, unknown>): number | undefined {
+  const input = numberAt(usage["input"]);
+  const output = numberAt(usage["output"]);
+  const total = numberAt(usage["totalTokens"]);
+  if (input === undefined && output === undefined && total === undefined) {
+    return undefined;
+  }
+  return (input ?? 0) + (numberAt(usage["cacheRead"]) ?? 0) + (numberAt(usage["cacheWrite"]) ?? 0);
 }
 
 function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): void {
@@ -303,7 +537,7 @@ function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): v
   target.output += output ?? 0;
   target.cacheRead += cacheRead ?? 0;
   target.cacheWrite += cacheWrite ?? 0;
-  target.total += total ?? (input ?? 0) + (output ?? 0);
+  target.total += total ?? (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) + (output ?? 0);
   const reasoning = numberAt(usage["reasoning"]);
   if (reasoning !== undefined) {
     target.reasoningReported = true;
@@ -440,6 +674,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   const commandTokens: Record<string, number> = {};
   const commandCd = { calls: 0, first: 0 };
   let turns = 0;
+  const promptTokenSizes: number[] = [];
   let currentTurn = 0;
   let directToolCalls = 0;
   let nestedToolCalls = 0;
@@ -474,6 +709,14 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     searchResolvedUnreported: 0,
   };
   const pendingSearchMulti = new Map<string, boolean>();
+  const shellCommands = {
+    segments: 0,
+    programs: {} as Record<string, number>,
+    opaqueCalls: 0,
+    mutationCalls: 0,
+    possibleMutationCalls: 0,
+  };
+  let sawBashCall = false;
   const pendingMutations: Array<{
     readonly callId: string | undefined;
     readonly toolName: string;
@@ -495,7 +738,12 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           timeToFirstToolMs = Math.max(0, observed.atMs - input.startedAtMs);
         }
         const toolName = stringAt(record["toolName"]) ?? "unknown";
-        if (preMutation === undefined && MUTATION_TOOL_NAMES.includes(toolName)) {
+        const startArguments = objectAt(record["args"]);
+        const startCommand = startArguments === undefined ? undefined : stringAt(startArguments["command"]);
+        const shellAnalysis =
+          toolName === "bash" && startCommand !== undefined ? analyzeShellCommand(startCommand) : undefined;
+        const mutationCandidate = MUTATION_TOOL_NAMES.includes(toolName) || shellAnalysis?.mutation === true;
+        if (preMutation === undefined && mutationCandidate) {
           pendingMutations.push({
             callId: stringAt(record["toolCallId"]),
             toolName,
@@ -506,7 +754,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           });
         }
         toolStarts += 1;
-        if (toolName === "edit" || toolName === "write") {
+        if (toolName === "edit" || toolName === "write" || shellAnalysis?.mutation === true) {
           hasSeenEdit = true;
           lastEditTurn = currentTurn;
         }
@@ -546,14 +794,24 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           if (token !== undefined) {
             commandTokens[token] = (commandTokens[token] ?? 0) + 1;
           }
-          // Search adoption: a named discovery tool is one discovery call; a bash call whose
-          // first word is a discovery program is too (counted on its own as well).
+          // Search adoption: a named discovery tool is one discovery call; a bash call with any
+          // discovery segment is too (counted on its own as well).
           if (DISCOVERY_TOOL_NAMES.includes(toolName)) {
             adoption.discoveryCalls += 1;
           }
-          if (toolName === "bash" && token !== undefined && BASH_DISCOVERY_TOKENS.includes(token)) {
-            adoption.discoveryCalls += 1;
-            adoption.bashDiscoveryCalls += 1;
+          if (shellAnalysis !== undefined) {
+            sawBashCall = true;
+            shellCommands.segments += shellAnalysis.segments.length;
+            for (const [program, count] of Object.entries(shellAnalysis.programs)) {
+              shellCommands.programs[program] = (shellCommands.programs[program] ?? 0) + count;
+            }
+            if (shellAnalysis.opaque) shellCommands.opaqueCalls += 1;
+            if (shellAnalysis.mutation) shellCommands.mutationCalls += 1;
+            if (shellAnalysis.possibleMutation) shellCommands.possibleMutationCalls += 1;
+            if (shellAnalysis.discovery) {
+              adoption.discoveryCalls += 1;
+              adoption.bashDiscoveryCalls += 1;
+            }
           }
           if (toolName === "search") {
             adoption.searchCalls += 1;
@@ -583,9 +841,13 @@ export function extractMetrics(input: MetricInput): CellMetrics {
               commandCd.first += 1;
             }
           }
-          if (toolName === "bash" && command !== undefined) {
-            const assessment = classifyBenchTestCommand(command);
-            if (assessment.isTestCommand) {
+          if (toolName === "bash" && command !== undefined && shellAnalysis !== undefined) {
+            // Classify each segment: `cd repo && node --test` is a test run, not an unknown line.
+            for (const segment of shellAnalysis.segments) {
+              const assessment = classifyBenchTestCommand(segment);
+              if (!assessment.isTestCommand) {
+                continue;
+              }
               if (assessment.category === "full") testCommandsFull += 1;
               else if (assessment.category === "filtered") testCommandsFiltered += 1;
               else testCommandsUnknown += 1;
@@ -653,7 +915,14 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           pendingTestStarts.delete(callId);
         }
         const endToolName = stringAt(record["toolName"]);
-        if (endToolName !== undefined && MUTATION_TOOL_NAMES.includes(endToolName)) {
+        const pendingBashMutation =
+          endToolName === "bash" && callId !== undefined
+            ? pendingMutations.some((pending) => pending.callId === callId && pending.toolName === "bash")
+            : false;
+        if (
+          endToolName !== undefined &&
+          (MUTATION_TOOL_NAMES.includes(endToolName) || pendingBashMutation)
+        ) {
           const pendingIndex = pendingMutations.findIndex(
             (pending) =>
               (callId !== undefined && pending.callId === callId) ||
@@ -669,9 +938,9 @@ export function extractMetrics(input: MetricInput): CellMetrics {
               timeToFirstSuccessfulMutationMs: Math.max(0, observed.atMs - input.startedAtMs),
               toolCallsBeforeMutation: snapshot.toolCallsBefore,
               sourceExposureBytes: snapshot.sourceExposureBytes,
-              usage: preMutationUsageOf(snapshot.usage),
+              usage: tokenUsageOf(snapshot.usage),
               usageSource: snapshot.usage.reported ? "message-usage" : "unreported",
-              costSource: preMutationCostSourceOf(snapshot.usage),
+              costSource: costSourceOf(snapshot.usage),
             };
             pendingMutations.length = 0;
           }
@@ -687,6 +956,10 @@ export function extractMetrics(input: MetricInput): CellMetrics {
           const reported = objectAt(message["usage"]);
           if (reported !== undefined) {
             accumulate(usage, reported);
+            const promptTokens = promptTokensOf(reported);
+            if (promptTokens !== undefined) {
+              promptTokenSizes.push(promptTokens);
+            }
           }
         }
         break;
@@ -703,6 +976,20 @@ export function extractMetrics(input: MetricInput): CellMetrics {
 
   const totals: TokenUsage = tokenUsageOf(usage);
   const costSource: CostSource = costSourceOf(usage);
+  const indexPrepMs = input.indexPrepMs ?? 0;
+  const wallTimeMs = Math.max(0, input.finishedAtMs - input.startedAtMs) + indexPrepMs;
+  const firstPromptTokens = promptTokenSizes[0];
+  const lastPromptTokens = promptTokenSizes[promptTokenSizes.length - 1];
+  const contextGrowth: ContextGrowth | undefined =
+    firstPromptTokens === undefined || lastPromptTokens === undefined
+      ? undefined
+      : {
+          requests: promptTokenSizes.length,
+          firstPromptTokens,
+          lastPromptTokens,
+          deltaTokens: lastPromptTokens - firstPromptTokens,
+        };
+  const repeatedResultCount = countRepeatedResults(summarizeToolResults(input.records));
 
   return {
     turns,
@@ -712,8 +999,11 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     commandExecutions,
     timeToFirstEditMs,
     timeToFirstToolMs,
-    wallTimeMs: Math.max(0, input.finishedAtMs - input.startedAtMs) + (input.indexPrepMs ?? 0),
-    indexPrepMs: input.indexPrepMs ?? 0,
+    wallTimeMs,
+    activeWallTimeMs: Math.max(0, wallTimeMs - indexPrepMs),
+    indexPrepMs,
+    ...(contextGrowth === undefined ? {} : { contextGrowth }),
+    repeatedResultCount,
     toolCallsByName,
     toolSequence,
     filesRead: [...filesRead].sort(),
@@ -724,6 +1014,7 @@ export function extractMetrics(input: MetricInput): CellMetrics {
       commandTokens,
       commandCd,
     },
+    ...(sawBashCall ? { shellCommands } : {}),
     usage: totals,
     usageSource: usage.reported ? "message-usage" : "unreported",
     costSource,

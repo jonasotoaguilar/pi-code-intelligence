@@ -42,7 +42,7 @@
  *   (directory entries are visited in sorted order) and says so.
  */
 
-import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 
 import type { DenialReason } from "../../contracts/evidence.ts";
@@ -364,31 +364,81 @@ export async function loadWorkspaceSnapshot(options: LoadWorkspaceSnapshotOption
         return;
       }
 
-      let size: number;
+      // Read through a descriptor with the caps enforced on the bytes actually
+      // read, not on astat-then-readFile pair: a file that grows or is swapped
+      // between stat and read cannot exceed maxFileBytes or the total budget.
+      let handle;
       try {
-        size = (await lstat(abs)).size;
+        handle = await open(abs, "r");
       } catch (error) {
         recordSkip(rel, "unreadable", errorDetail(error));
         continue;
       }
-      if (size > maxFileBytes) {
-        recordSkip(rel, "oversize", `${String(size)} bytes exceeds the per-file cap ${String(maxFileBytes)}`);
-        continue;
-      }
-      if (totalBytes + size > maxBytes) {
-        truncated = true;
-        recordSkip(rel, "truncated", `snapshot byte cap ${String(maxBytes)} would be exceeded`);
-        limits.push(`snapshot-truncated:max-bytes:${String(maxBytes)}`);
-        continue;
-      }
-
-      let bytes: Buffer;
+      let bytes: Buffer | undefined;
       try {
-        bytes = await readFile(abs);
-      } catch (error) {
-        recordSkip(rel, "unreadable", errorDetail(error));
-        continue;
+        let opened;
+        try {
+          opened = await handle.stat();
+        } catch (error) {
+          recordSkip(rel, "unreadable", errorDetail(error));
+          continue;
+        }
+        if (!opened.isFile()) {
+          recordSkip(rel, "not-a-regular-file", "only regular files are loaded");
+          continue;
+        }
+        const size = opened.size;
+        if (size > maxFileBytes) {
+          recordSkip(rel, "oversize", `${String(size)} bytes exceeds the per-file cap ${String(maxFileBytes)}`);
+          continue;
+        }
+        if (totalBytes + size > maxBytes) {
+          truncated = true;
+          recordSkip(rel, "truncated", `snapshot byte cap ${String(maxBytes)} would be exceeded`);
+          limits.push(`snapshot-truncated:max-bytes:${String(maxBytes)}`);
+          continue;
+        }
+        const byteCap = Math.min(maxFileBytes, maxBytes - totalBytes);
+        const chunks: Buffer[] = [];
+        let readBytes = 0;
+        let overCap = false;
+        let failed = false;
+        for (;;) {
+          // Read one byte past the cap so growth past it is detected, never loaded.
+          const want = Math.min(64 * 1024, byteCap + 1 - readBytes);
+          if (want <= 0) { overCap = true; break; }
+          const chunk = Buffer.alloc(want);
+          let n: number;
+          try {
+            ({ bytesRead: n } = await handle.read(chunk, 0, want, null));
+          } catch (error) {
+            recordSkip(rel, "unreadable", errorDetail(error));
+            failed = true;
+            break;
+          }
+          if (n === 0) break;
+          readBytes += n;
+          if (readBytes > byteCap) { overCap = true; break; }
+          chunks.push(chunk.subarray(0, n));
+        }
+        if (failed) {
+          continue;
+        }
+        if (overCap) {
+          if (readBytes > maxFileBytes) {
+            recordSkip(rel, "oversize", `${String(readBytes)} bytes exceeds the per-file cap ${String(maxFileBytes)}`);
+          } else {
+            truncated = true;
+            recordSkip(rel, "truncated", `snapshot byte cap ${String(maxBytes)} would be exceeded`);
+            limits.push(`snapshot-truncated:max-bytes:${String(maxBytes)}`);
+          }
+          continue;
+        }
+        bytes = Buffer.concat(chunks);
+      } finally {
+        await handle.close().catch(() => undefined);
       }
+      if (bytes === undefined) continue;
       if (bytes.includes(0)) {
         recordSkip(rel, "binary", "file contains NUL bytes");
         continue;

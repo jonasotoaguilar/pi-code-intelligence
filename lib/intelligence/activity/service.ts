@@ -25,11 +25,14 @@
  *   this service as a cross-kind ranking.
  */
 
+import { isAbsolute, resolve } from "node:path";
+
 import type { CommandRunner } from "../../../contracts/ports.ts";
 import { parseNameStatusZ } from "../context/project.ts";
 import {
   buildCommitIndex,
   coChangeFor,
+  commitIndexFingerprint,
   COMMIT_INDEX_ENV,
   type ChangedSymbolsExtractor,
   type CommitIndex,
@@ -69,6 +72,7 @@ export interface ActivityServiceOptions {
   readonly structured?: StructuredActivityProvider;
   /** Pre-task cutoff; absent means no temporal restriction. */
   readonly cutoff?: ActivityCutoff;
+  /** Canonical base (session cwd) relative workdirs resolve against; never the host process cwd when supplied. */
   readonly defaultWorkdir?: string;
   readonly maxCommits?: number;
   readonly timeoutMs?: number;
@@ -274,31 +278,56 @@ function structuredToItem(item: StructuredActivityItem, nowMs: number): Activity
 export function createActivityService(options: ActivityServiceOptions): ActivityService {
   const now = options.now ?? (() => Date.now());
   const cutoffAt = cutoffMs(options.cutoff);
-  const indexCache = new Map<string, Promise<CommitIndex>>();
+  const indexCache = new Map<string, { readonly fingerprint: string | undefined; readonly promise: Promise<CommitIndex> }>();
 
-  function indexFor(workdir: string): Promise<CommitIndex> {
-    let cached = indexCache.get(workdir);
-    if (cached === undefined) {
-      cached = buildCommitIndex(options.runner, {
-        workdir,
-        maxCommits: options.maxCommits,
-        timeoutMs: options.timeoutMs,
-        maxOutputBytes: options.maxOutputBytes,
-        changedSymbols: options.changedSymbols,
-      }).catch((error: unknown) => ({
-        workdir,
-        status: "unavailable" as const,
-        commits: [],
-        detail: `commit index failed: ${error instanceof Error ? error.message : String(error)}`,
-        limits: [],
-      }));
-      indexCache.set(workdir, cached);
+  async function indexFor(workdir: string): Promise<CommitIndex> {
+    // Freshness: serve the cached index only while branch+HEAD still match
+    // the fingerprint captured at build time. A new commit, HEAD move or
+    // branch switch rebuilds; an unresolvable fingerprint (transient git
+    // failure, unborn HEAD) never matches, so it rebuilds too.
+    const fingerprint = await commitIndexFingerprint(options.runner, workdir, {
+      timeoutMs: options.timeoutMs,
+      maxOutputBytes: options.maxOutputBytes,
+    });
+    const cached = indexCache.get(workdir);
+    if (cached !== undefined && fingerprint !== undefined && cached.fingerprint === fingerprint) {
+      return cached.promise;
     }
-    return cached;
+    const promise = buildCommitIndex(options.runner, {
+      workdir,
+      maxCommits: options.maxCommits,
+      timeoutMs: options.timeoutMs,
+      maxOutputBytes: options.maxOutputBytes,
+      changedSymbols: options.changedSymbols,
+    }).catch((error: unknown) => ({
+      workdir,
+      status: "unavailable" as const,
+      commits: [],
+      detail: `commit index failed: ${error instanceof Error ? error.message : String(error)}`,
+      limits: [],
+    }));
+    const entry = { fingerprint, promise };
+    indexCache.set(workdir, entry);
+    // Transient failures are not cached: an `unavailable` index is evicted
+    // once settled so the next call retries instead of pinning the failure.
+    void promise.then((index) => {
+      if (index.status === "unavailable" && indexCache.get(workdir) === entry) indexCache.delete(workdir);
+    });
+    return promise;
   }
 
+  /**
+   * The one canonical workdir resolution, shared by authorization and
+   * execution: relative values resolve against the session cwd
+   * (`defaultWorkdir`), never the host process cwd; the result is always
+   * absolute, and that same path is what `isWorkdirAllowed` tests and what
+   * the git runner receives as `cwd`. Without a default the process cwd is
+   * the only available base.
+   */
   function resolveWorkdir(requested: string | undefined): string {
-    return requested ?? options.defaultWorkdir ?? ".";
+    const base = options.defaultWorkdir !== undefined ? resolve(options.defaultWorkdir) : process.cwd();
+    const value = requested ?? base;
+    return isAbsolute(value) ? resolve(value) : resolve(base, value);
   }
 
   function denied(workdir: string): boolean {
@@ -712,7 +741,7 @@ export function createActivityService(options: ActivityServiceOptions): Activity
     get,
     refresh(workdir?: string): void {
       if (workdir === undefined) indexCache.clear();
-      else indexCache.delete(workdir);
+      else indexCache.delete(resolveWorkdir(workdir));
     },
   };
 }

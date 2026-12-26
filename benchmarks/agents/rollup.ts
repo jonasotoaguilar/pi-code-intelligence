@@ -5,7 +5,7 @@ import {
   type TestCommandAggregate,
 } from "./aggregates.ts";
 import { ARGUMENT_SELECTORS, zeroArgumentCounts } from "./metrics.ts";
-import type { ArgumentCounts, ArgumentSelector, CellResult, TaskFront, TaskTier } from "./types.ts";
+import type { ArgumentCounts, ArgumentSelector, CellResult, ShellCommandMetrics, TaskFront, TaskTier } from "./types.ts";
 
 /**
  * The three fronts the realignment measures, per tier.
@@ -45,6 +45,8 @@ export interface RollupEntry {
    * zero, so a reader never has to treat a missing object as "not measured".
    */
   readonly argumentCounts: ArgumentCounts;
+  /** Shell segmentation counters summed over the entry's cells; absent when no cell ran bash. */
+  readonly shellCommands?: ShellCommandMetrics;
   /** T10 test-command counters summed over the entry's cells; absent on older records. */
   readonly testCommands?: TestCommandAggregate;
   /** T10 auto-test hook counters summed over the entry's cells; absent when no cell has them. */
@@ -91,6 +93,15 @@ interface RollupAccumulator {
     commandTokens: Record<string, number>;
     commandCd: { calls: number; first: number };
   };
+  shellCommands:
+    | {
+        segments: number;
+        programs: Record<string, number>;
+        opaqueCalls: number;
+        mutationCalls: number;
+        possibleMutationCalls: number;
+      }
+    | undefined;
 }
 
 /**
@@ -192,6 +203,7 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
       toolCalls: {},
       cellList: [],
       argumentCounts: zeroArgumentCounts(),
+      shellCommands: undefined,
     };
 
     const metrics = cell.metrics;
@@ -228,6 +240,24 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
     }
     entry.argumentCounts.commandCd.calls += numeric(cellArguments?.commandCd?.calls);
     entry.argumentCounts.commandCd.first += numeric(cellArguments?.commandCd?.first);
+    const cellShell = metrics.shellCommands;
+    if (cellShell !== undefined) {
+      const shell = entry.shellCommands ?? {
+        segments: 0,
+        programs: {},
+        opaqueCalls: 0,
+        mutationCalls: 0,
+        possibleMutationCalls: 0,
+      };
+      shell.segments += numeric(cellShell.segments);
+      for (const [program, count] of Object.entries(cellShell.programs ?? {})) {
+        shell.programs[program] = (shell.programs[program] ?? 0) + numeric(count);
+      }
+      shell.opaqueCalls += numeric(cellShell.opaqueCalls);
+      shell.mutationCalls += numeric(cellShell.mutationCalls);
+      shell.possibleMutationCalls += numeric(cellShell.possibleMutationCalls);
+      entry.shellCommands = shell;
+    }
     entries.set(key, entry);
   }
 
@@ -259,6 +289,7 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
         tokens: entry.tokens,
         toolCalls: entry.toolCalls,
         argumentCounts: entry.argumentCounts,
+        ...(entry.shellCommands === undefined ? {} : { shellCommands: entry.shellCommands }),
         ...(testCommands === undefined ? {} : { testCommands }),
         ...(autoTest === undefined ? {} : { autoTest }),
       };

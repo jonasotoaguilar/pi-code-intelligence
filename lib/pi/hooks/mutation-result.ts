@@ -247,6 +247,14 @@ export async function refreshReadSnapshotFromDisk(
   cwd?: string,
 ): Promise<void> {
   const absolutePath = resolveSnapshotPath(path, cwd);
+  // F15: capture the generation this refresh started in; a clearAll() during the async
+  // read advances it, dropping the late record and sparing a newer snapshot from forget.
+  const generation = typeof snapshots.generation === "function" ? snapshots.generation() : undefined;
+  const forgetIfCurrent = (): void => {
+    if (generation === undefined || typeof snapshots.generation !== "function" || snapshots.generation() === generation) {
+      snapshots.forget(absolutePath);
+    }
+  };
   try {
     const handle = await fsOpen(absolutePath, "r");
     try {
@@ -255,18 +263,18 @@ export async function refreshReadSnapshotFromDisk(
       for await (const chunk of handle.createReadStream()) {
         total += chunk.byteLength;
         if (total > READ_SNAPSHOT_MAX_BYTES) {
-          snapshots.forget(absolutePath);
+          forgetIfCurrent();
           return;
         }
         chunks.push(Buffer.from(chunk));
       }
-      snapshots.record(absolutePath, Buffer.concat(chunks));
+      snapshots.record(absolutePath, Buffer.concat(chunks), undefined, generation);
     } finally {
       await handle.close();
     }
   } catch {
     try {
-      snapshots.forget(absolutePath);
+      forgetIfCurrent();
     } catch {
       // Best-effort bookkeeping only.
     }
@@ -314,12 +322,23 @@ export interface MutationResultHookOptions {
   isNestedCall?: (toolCallId: string) => boolean;
 }
 
-/** Session/branch ids from a hook context, with the tools' `session-unknown`/`main` defaults. */
+/**
+ * Session/branch ids from a hook context, with the tools' `session-unknown`/`main`
+ * defaults. F02/S42: the branch identity is the ROOT entry of `getBranch()` (stable
+ * across appends; Pi exposes no stable branch id), with the leaf only as fallback.
+ */
 function sessionIdsOfValue(value: unknown): { sessionId: string; branchId: string } {
   try {
-    const manager = (value as { sessionManager?: { getSessionId?: () => unknown; getLeafId?: () => unknown } } | undefined)?.sessionManager;
+    const manager = (value as { sessionManager?: { getSessionId?: () => unknown; getLeafId?: () => unknown; getBranch?: () => unknown } } | undefined)?.sessionManager;
     const sessionId = manager?.getSessionId?.();
-    const branchId = manager?.getLeafId?.();
+    let branchId: unknown;
+    try {
+      const branch = manager?.getBranch?.();
+      branchId = Array.isArray(branch) ? (branch[0] as { id?: unknown } | undefined)?.id : undefined;
+    } catch {
+      branchId = undefined;
+    }
+    if (typeof branchId !== "string" || branchId.length === 0) branchId = manager?.getLeafId?.();
     return {
       sessionId: typeof sessionId === "string" && sessionId.length > 0 ? sessionId : "session-unknown",
       branchId: typeof branchId === "string" && branchId.length > 0 ? branchId : "main",
@@ -401,6 +420,10 @@ export async function mintVerifiedMutationEvidence(
     if ((typeof parent === "string" && parent.length > 0) || options.isNestedCall?.(toolCallId) === true) return false;
     const input = (record["input"] as Record<string, unknown> | undefined) ?? {};
     const cwd = cwdOfValue(ctx) ?? cwdOfValue(record);
+    // F15: capture the generation this mint started in, before the async file read;
+    // a compact/tree/session change meanwhile advances it and the writes below drop.
+    const generation = typeof options.evidence.generation === "function" ? options.evidence.generation() : undefined;
+    const deliveredGeneration = typeof options.delivered?.generation === "function" ? options.delivered.generation() : undefined;
     const finalText = await readBoundedFile(facts.path, cwd);
     if (finalText === undefined) return false;
     const fileLines = splitDeliveredLines(finalText);
@@ -421,8 +444,15 @@ export async function mintVerifiedMutationEvidence(
       if (typeof oldText !== "string" || typeof newText !== "string" || newText.length === 0 || oldText === newText) return false;
       if (countOccurrences(finalText, newText) !== 1) return false;
       if (oldText.length > 0 && countOccurrences(finalText, oldText) !== 0) return false;
+      // F03/S43: a partial-line replacement never proves the model saw the whole line,
+      // and CRLF offsets are guesswork — fail open to a full read in both cases.
+      if (finalText.includes("\r")) return false;
       const at = finalText.indexOf(newText);
-      startLine = splitDeliveredLines(finalText.slice(0, at)).length + 1;
+      const endAt = at + newText.length;
+      const alignedStart = at === 0 || finalText[at - 1] === "\n";
+      const alignedEnd = endAt === finalText.length || finalText[endAt] === "\n";
+      if (!alignedStart || !alignedEnd) return false;
+      startLine = finalText.slice(0, at).split("\n").length;
       endLine = startLine + Math.max(1, splitDeliveredLines(newText).length) - 1;
       if (endLine > fileLines.length) return false;
     }
@@ -444,6 +474,7 @@ export async function mintVerifiedMutationEvidence(
       sessionId,
       branchId,
       observedInTranscript: true,
+      ...(generation === undefined ? {} : { generation }),
     });
     if (evidenceId === undefined) return false;
     options.delivered?.record(workspace, rel, {
@@ -451,6 +482,7 @@ export async function mintVerifiedMutationEvidence(
       endLine,
       fingerprint: fingerprintDeliveredLines(fileLines.slice(startLine - 1, endLine)),
       evidenceId,
+      ...(deliveredGeneration === undefined ? {} : { generation: deliveredGeneration }),
     });
     return true;
   } catch {

@@ -127,10 +127,11 @@ export const SEARCH_TOOL_LABEL = "Search";
  * which form to write.
  */
 export const SEARCH_TOOL_DESCRIPTION =
-  "Search is the primary Context Engine tool: start from the task, name the evidence, pick the best call(s). explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions/statements/tests/related; tests/docs/config: paths/counts. Bash stays for builds/tests/git/scripts/running. " +
-  "Query shape routes automatically: literal search({query:\"application/json\"}); files search({query:\"src/**/*.ts\"}); definition search({query:\"refreshSession\"}); callers search({query:\"who calls refreshSession?\"}); tests (static, not proof of coverage) search({query:\"which tests cover refreshSession?\"}); search({query:\"refreshSession\",scope:\"src\"}); search({query:\"refreshSession\",workdir:\"../wt\",scope:\"src\"}). Quotes = literal. " +
-  "Ask whole questions: who calls/imports X? (direct edges only), what breaks if I change X?, how does X reach Y?, related context? Same anchor: ONE search query — search({query:\"who calls X, which tests cover X, what breaks if I change X, related context?\"}) — per-type coverage; anchors differ: parallel independent search calls in one turn (Codemode too). " +
-  "Replace N Bash turns — grep chains, find+cat/sed, pipelines, per-package loops — with ONE scoped/combined search. Beyond Bash: re-export origin (direct vs via re-export), verified vs textual-candidate, static tests, impact/flow/related, coverage/total/nextOffset.";
+  "Search: start from the task. explain/flow: definition+chain; bugfix/debug: failing path/callers/tests; refactor/impact: callers/importers, re-export origin, what breaks; implement/review: definitions/tests. Bash stays for builds/tests/git/scripts/running. " +
+  "Tests are static candidates, not proof of coverage. " +
+  "Shape routes automatically: literal (quotes=literal), path/glob, identifier, whole question: who calls/imports X? (direct edges only), what breaks if I change X?, how does X reach Y?, related context?; scope/workdir restrict. " +
+  "Same anchor ONE search query: search({query:\"who calls X, which tests cover X, what breaks if I change X, related context?\"}) — per-type coverage; anchors differ: parallel calls (Codemode too). Replace N Bash turns — grep chains, find+cat/sed, pipelines — with ONE scoped/combined search. " +
+  "Beyond Bash: re-export origin (direct vs via re-export), verified vs textual-candidate, impact/flow/related, coverage/total/nextOffset; read outline:true or ranges for missing bodies.";
 
 export const SearchInputSchema = Type.Object(
   {
@@ -138,14 +139,14 @@ export const SearchInputSchema = Type.Object(
       minLength: 1,
       maxLength: 500,
       description:
-        'grep/find base: literal (quoted), path/glob, identifier or whole question; combine same-anchor asks.',
+        'grep/find: literal, path/glob, identifier, whole question.',
     }),
     scope: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 500,
         description:
-          'In-workspace base like cd path e.g. "src"; omit = all; workdir resolves workspace (default call cwd) > scope inside it > include/exclude intersect; escapes refused.',
+          'cd path in workspace; omit=all; workdir resolves workspace > scope > include/exclude intersect.',
       }),
     ),
     workdir: Type.Optional(
@@ -153,18 +154,18 @@ export const SearchInputSchema = Type.Object(
         minLength: 1,
         maxLength: 500,
         description:
-          'Other workspace/worktree like cd <path> relative to cwd.',
+          'Other workspace: cd <path>.',
       }),
     ),
     regex: Type.Optional(
       Type.Boolean({
         description:
-          "grep -E regex text search; default literal.",
+          "grep -E; default literal.",
       }),
     ),
     ignoreCase: Type.Optional(
       Type.Boolean({
-        description: "grep -i case-insensitive text search.",
+        description: "grep -i.",
       }),
     ),
     context: Type.Optional(
@@ -172,7 +173,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 5,
         description:
-          "grep -C/-A/-B text lines around matches (0-5); structural excerpts around non-primary items (default 0; omitted/0 unchanged)."
+          "grep -C/-A/-B text lines (0-5); structural excerpts; omitted/0 unchanged."
       }),
     ),
     limit: Type.Optional(
@@ -180,7 +181,7 @@ export const SearchInputSchema = Type.Object(
         minimum: 1,
         maximum: 1000,
         description:
-          "grep head/-m any route: matches (text default 100), files/entries (path default 1000), presentation items (structural); 1-1000, lower provider cap named; obey once."
+          "grep head/-m (1-1000): matches/files/presentation items."
       }),
     ),
     offset: Type.Optional(
@@ -188,13 +189,13 @@ export const SearchInputSchema = Type.Object(
         minimum: 0,
         maximum: 10000,
         description:
-          "Paging/skip (0-10000); pair limit; total/nextOffset."
+          "skip/paging (0-10000)."
       }),
     ),
     output_mode: Type.Optional(
       Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], {
         description:
-          '"content" (grep -n default), "files_with_matches" (grep -rl), "count" (grep -c).',
+          '"content" grep -n, "files_with_matches" grep -rl, "count" grep -c.',
       }),
     ),
     include: Type.Optional(
@@ -202,7 +203,7 @@ export const SearchInputSchema = Type.Object(
         minItems: 1,
         maxItems: 8,
         description:
-          "grep --include: up to 8 path/globs within scope."
+          "grep --include ≤8."
       }),
     ),
     exclude: Type.Optional(
@@ -210,7 +211,7 @@ export const SearchInputSchema = Type.Object(
         minItems: 1,
         maxItems: 8,
         description:
-          "grep --exclude/-v: up to 8 excluded path/globs within scope."
+          "grep --exclude ≤8."
       }),
     ),
   },
@@ -687,12 +688,11 @@ export interface MultiOperationDetail {
 }
 
 /** The `<tools>` prompt section is built from this snippet alone; one line, naming the jobs. */
-export const SEARCH_PROMPT_SNIPPET =
-  "Search with search: task evidence \u2014 definitions, callers, tests, impact, paths";
+export const SEARCH_PROMPT_SNIPPET = "Search with search: task evidence";
 
 /** At most three bullets, each naming the tool and the form it takes. */
 export const SEARCH_PROMPT_GUIDELINES: readonly string[] = [
-  "search task-first: task -> evidence -> exact search call(s); same-anchor = ONE combined query; Bash stays for builds, tests, git, scripts. Combine text/path/count/files/context hits with reads:[{outline:true}]/ranges only for missing bodies. On structural results follow the Stop line: complete-within-scope = stop; partial = named limit once, never re-grep; empty/partial is not proof of absence.",
+  "search task-first: task -> evidence -> exact search call(s); same-anchor = ONE combined query; Bash stays for builds, tests, git, scripts. structural results: follow the Stop line when shown — complete-within-scope = stop; partial = named limit once, never re-grep; empty/partial is not proof of absence.",
 ];
 
 /** Host text/path delegation is bounded by these limits, never by a caller-supplied knob. */
@@ -1741,6 +1741,8 @@ export function createSearchTool(
     workspaceRoot: string,
     ctx: unknown,
     toolCallId: string,
+    evidenceGeneration?: number,
+    deliveredGeneration?: number,
   ): void => {
     const delivered = deps.delivered;
     if (delivered === undefined) {
@@ -1786,6 +1788,7 @@ export function createSearchTool(
             sessionId,
             branchId,
             observedInTranscript: true,
+            ...(evidenceGeneration === undefined ? {} : { generation: evidenceGeneration }),
           });
         }
         delivered.record(workspaceRoot, item.relativePath, {
@@ -1794,6 +1797,11 @@ export function createSearchTool(
           ...(item.symbol === undefined ? {} : { symbol: item.symbol }),
           fingerprint,
           ...(evidenceId === undefined ? {} : { evidenceId }),
+          // F15 guard input only: pass it when stale (the registry drops the write);
+          // when still current omit it so the stored block keeps its shipped shape.
+          ...(deliveredGeneration === undefined || deliveredGeneration === delivered.generation()
+            ? {}
+            : { generation: deliveredGeneration }),
         });
       }
     }
@@ -1809,6 +1817,10 @@ export function createSearchTool(
     runOpts?: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean },
     shared?: SharedSearchContext,
   ): Promise<SearchOutcome> {
+    // F15: capture the generations this operation started in, before any await below;
+    // a clear meanwhile advances them and the recordDelivered writes drop (late result).
+    const evidenceGeneration = typeof deps.evidence?.generation === "function" ? deps.evidence.generation() : undefined;
+    const deliveredGeneration = typeof deps.delivered?.generation === "function" ? deps.delivered.generation() : undefined;
     // A multi-intent query appends its canonical intents to the route header; a single-intent
     // query keeps the shipped header byte-identical.
     const header =
@@ -2718,7 +2730,7 @@ export function createSearchTool(
           },
         };
       }
-      recordDelivered(shown, workspace.root, ctx, toolCallId);
+      recordDelivered(shown, workspace.root, ctx, toolCallId, evidenceGeneration, deliveredGeneration);
       // Price the COMPLETE visible response (route header and past-end notice included) and
       // recompute any token-budget overage from this shown page only.
       const priced = priceStructuralResponse(

@@ -55,6 +55,45 @@ function termCounts(text: string): Map<string, number> {
   return counts;
 }
 
+/* Precomputed BM25 statistics (S54): built once per index, keyed by the
+   index object itself (WeakMap — follows the index lifecycle, no separate
+   global cache). `builds` exposes the build count for tests/observability. */
+interface PreparedDoc {
+  readonly chunk: DocChunk;
+  readonly counts: readonly [Map<string, number>, Map<string, number>, Map<string, number>];
+  readonly lengths: readonly [number, number, number];
+}
+interface PreparedIndex {
+  readonly docs: readonly PreparedDoc[];
+  readonly fields: readonly { readonly weight: number; readonly df: ReadonlyMap<string, number>; readonly avgLen: number }[];
+  readonly fileByPath: ReadonlyMap<string, IndexedDocFile>;
+  builds: number;
+}
+const preparedByIndex = new WeakMap<ProjectDocIndex, PreparedIndex>();
+const bmLength = (m: ReadonlyMap<string, number>): number => { let n = 0; for (const v of m.values()) n += v; return n; };
+function prepareBm25(searchChunks: readonly DocChunk[], files: readonly IndexedDocFile[]): PreparedIndex {
+  const docs: PreparedDoc[] = searchChunks.map((chunk) => {
+    const counts: [Map<string, number>, Map<string, number>, Map<string, number>] = [
+      termCounts(chunk.headingPath.join(" ")),
+      termCounts(chunk.path),
+      termCounts(chunk.text),
+    ];
+    return { chunk, counts, lengths: [bmLength(counts[0]), bmLength(counts[1]), bmLength(counts[2])] };
+  });
+  const weights = [3, 2, 1];
+  const fields = weights.map((weight, fi) => {
+    const df = new Map<string, number>();
+    let total = 0;
+    for (const d of docs) { total += d.lengths[fi] as number; for (const term of (d.counts[fi] as Map<string, number>).keys()) df.set(term, (df.get(term) ?? 0) + 1); }
+    return { weight, df, avgLen: docs.length === 0 ? 1 : Math.max(1, total / docs.length) };
+  });
+  return { docs, fields, fileByPath: new Map(files.map((f) => [f.path, f])), builds: 1 };
+}
+/** How many times BM25 statistics were built for this index (1 once built/prepared). */
+export function getBm25StatsBuildCount(index: ProjectDocIndex): number {
+  return preparedByIndex.get(index)?.builds ?? 0;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Heading-aware chunker                                                      */
 /* -------------------------------------------------------------------------- */
@@ -360,6 +399,10 @@ export function buildProjectDocIndex(
 
   const files: IndexedDocFile[] = [];
   const chunks: DocChunk[] = [];
+  // Searchable corpus (S54): includes duplicate files/chunks under their own
+  // path/heading so alternative locations stay retrievable; the public
+  // `chunks` list keeps the existing deduped shape.
+  const searchableChunks: DocChunk[] = [];
   const byHash = new Map<string, string>();
   const seenChunkKeys = new Set<string>();
   let duplicateFiles = 0;
@@ -371,14 +414,13 @@ export function buildProjectDocIndex(
     if (excluded.has(normPath)) { pushOnce(`excluded:${normPath}`); continue; }
     const contentHash = file.contentHash ?? sha256Hex(Buffer.from(file.text, "utf8"));
     const firstPath = byHash.get(contentHash);
-    if (firstPath !== undefined) {
-      duplicateFiles += 1;
-      files.push({ path: normPath, kind: file.kind ?? kindForDocPath(normPath), format: detectDocFormat(normPath), sizeBytes: byteLen(file.text), contentHash, chunkCount: 0, duplicateOf: firstPath });
-      continue;
+    const isDuplicateFile = firstPath !== undefined;
+    if (isDuplicateFile) duplicateFiles += 1;
+    else {
+      if (accepted >= maxFiles) { pushOnce(`max-files:${maxFiles}`); break; }
+      byHash.set(contentHash, normPath);
+      accepted += 1;
     }
-    if (accepted >= maxFiles) { pushOnce(`max-files:${maxFiles}`); break; }
-    byHash.set(contentHash, normPath);
-    accepted += 1;
     const { chunks: fileChunks, limits: chunkLimits } = chunkDocumentation(file.text, {
       path: normPath,
       ...(options.maxChunksPerFile === undefined ? {} : { maxChunks: options.maxChunksPerFile }),
@@ -387,28 +429,34 @@ export function buildProjectDocIndex(
     chunkLimits.forEach(pushOnce);
     let keptForFile = 0;
     for (const chunk of fileChunks) {
-      if (chunk.kind !== "heading") {
+      let publicSkip = isDuplicateFile;
+      if (!publicSkip && chunk.kind !== "heading") {
         const key = `${chunk.kind}:${chunk.contentHash}`;
-        if (seenChunkKeys.has(key)) { duplicateChunks += 1; continue; }
-        seenChunkKeys.add(key);
+        if (seenChunkKeys.has(key)) { duplicateChunks += 1; publicSkip = true; }
+        else seenChunkKeys.add(key);
       }
-      if (chunks.length >= maxTotalChunks) { pushOnce(`max-total-chunks:${maxTotalChunks}`); break; }
+      if (searchableChunks.length < maxTotalChunks) searchableChunks.push(chunk);
+      else pushOnce(`max-total-chunks:${maxTotalChunks}`);
+      if (publicSkip) continue;
+      if (chunks.length >= maxTotalChunks) { pushOnce(`max-total-chunks:${maxTotalChunks}`); continue; }
       chunks.push(chunk);
       keptForFile += 1;
     }
-    files.push({ path: normPath, kind: file.kind ?? kindForDocPath(normPath), format: detectDocFormat(normPath), sizeBytes: byteLen(file.text), contentHash, chunkCount: keptForFile });
+    files.push({ path: normPath, kind: file.kind ?? kindForDocPath(normPath), format: detectDocFormat(normPath), sizeBytes: byteLen(file.text), contentHash, chunkCount: isDuplicateFile ? 0 : keptForFile, ...(isDuplicateFile ? { duplicateOf: firstPath as string } : {}) });
   }
   const fileHashByPath = new Map(files.map((f) => [f.path, f.contentHash]));
   void fileHashByPath;
   if (duplicateFiles > 0) pushOnce(`duplicate-files:${duplicateFiles}`);
   if (duplicateChunks > 0) pushOnce(`duplicate-chunks:${duplicateChunks}`);
-  return {
+  const index: ProjectDocIndex = {
     chunks,
     files,
     limits,
     ...(options.fingerprint === undefined ? {} : { fingerprint: options.fingerprint }),
     stats: { fileCount: files.filter((f) => f.duplicateOf === undefined).length, chunkCount: chunks.length, duplicateFiles, duplicateChunks },
   };
+  preparedByIndex.set(index, prepareBm25(searchableChunks, files));
+  return index;
 }
 
 export interface DocSearchHit {
@@ -428,7 +476,6 @@ export interface DocSearchHit {
   readonly indexFingerprint?: string;
 }
 
-const FIELD_WEIGHTS = { heading: 3, path: 2, body: 1 } as const;
 const BM25_K1 = 1.2;
 const BM25_B = 0.75;
 
@@ -469,26 +516,15 @@ export function searchProjectDocIndex(
   const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 10) || 10));
   const kindFilter = new Set(options.kinds ?? options.chunkKinds ?? []);
 
-  const docs = index.chunks.map((chunk) => ({
-    chunk,
-    heading: termCounts(chunk.headingPath.join(" ")),
-    path: termCounts(chunk.path),
-    body: termCounts(chunk.text),
-  }));
-  const avg = (get: (d: (typeof docs)[number]) => ReadonlyMap<string, number>): number => {
-    const total = docs.reduce((sum, d) => sum + [...get(d).values()].reduce((a, b) => a + b, 0), 0);
-    return docs.length === 0 ? 1 : Math.max(1, total / docs.length);
-  };
-  const dfFor = (get: (d: (typeof docs)[number]) => ReadonlyMap<string, number>): Map<string, number> => {
-    const df = new Map<string, number>();
-    for (const d of docs) for (const term of get(d).keys()) df.set(term, (df.get(term) ?? 0) + 1);
-    return df;
-  };
-  const fields = [
-    { weight: FIELD_WEIGHTS.heading, get: (d: (typeof docs)[number]) => d.heading, df: dfFor((d) => d.heading), avgLen: avg((d) => d.heading) },
-    { weight: FIELD_WEIGHTS.path, get: (d: (typeof docs)[number]) => d.path, df: dfFor((d) => d.path), avgLen: avg((d) => d.path) },
-    { weight: FIELD_WEIGHTS.body, get: (d: (typeof docs)[number]) => d.body, df: dfFor((d) => d.body), avgLen: avg((d) => d.body) },
-  ];
+  // Precomputed at build time (S54); lazily prepared once for indexes not
+  // built via buildProjectDocIndex, then reused for every subsequent search.
+  let prepared = preparedByIndex.get(index);
+  if (prepared === undefined) {
+    prepared = prepareBm25(index.chunks, index.files);
+    preparedByIndex.set(index, prepared);
+  }
+  const docs = prepared.docs;
+  const fields = prepared.fields.map((f, i) => ({ ...f, get: (d: PreparedDoc) => d.counts[i] as Map<string, number>, len: (d: PreparedDoc) => d.lengths[i] as number }));
 
   const hits: DocSearchHit[] = [];
   for (const doc of docs) {
@@ -497,12 +533,11 @@ export function searchProjectDocIndex(
     const matched = new Set<string>();
     for (const field of fields) {
       const counts = field.get(doc);
-      const len = [...counts.values()].reduce((a, b) => a + b, 0);
-      score += field.weight * bm25FieldScore(queryTerms, counts, len, field.avgLen, field.df, docs.length);
+      score += field.weight * bm25FieldScore(queryTerms, counts, field.len(doc), field.avgLen, field.df, docs.length);
       for (const t of queryTerms) if (counts.has(t)) matched.add(t);
     }
     if (score <= 0) continue;
-    const fileHash = index.files.find((f) => f.path === doc.chunk.path)?.contentHash;
+    const fileHash = prepared.fileByPath.get(doc.chunk.path)?.contentHash;
     hits.push({
       chunkId: doc.chunk.id,
       path: doc.chunk.path,

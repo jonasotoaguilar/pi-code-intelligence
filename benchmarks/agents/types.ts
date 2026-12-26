@@ -25,6 +25,8 @@ export type SuiteName =
 
 export type ArmId =
   | "A"
+  | "A-CM"
+  | "BV"
   | "B"
   | "C"
   | "D"
@@ -81,7 +83,12 @@ export type ArmId =
   | "SCG"
   | "COG"
   | "SOP"
-  | "SH";
+  | "SH"
+  | "SNORW"
+  | "SMIN"
+  | "SRD"
+  | "SED"
+  | "SBS";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -389,6 +396,72 @@ export interface AgentTask {
   };
 }
 
+/** One row of the single official-model table (S17); defined once, consumed by plan/runner. */
+export interface OfficialModel {
+  readonly key: string;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly providerModel: string;
+  readonly canonicalId: string;
+  readonly checkpoint: string;
+  readonly contextTokens: number;
+  readonly maxOutputTokens: number;
+  /** Declared effort vocabulary; empty means the model declares none (MiMo). */
+  readonly thinkingLevels: readonly string[];
+  readonly historicalControlThinking?: string;
+}
+
+/** Declared capabilities recorded per matrix cell (S17). */
+export interface ModelCapabilities {
+  readonly contextTokens: number;
+  readonly maxOutputTokens: number;
+  readonly thinkingLevels: readonly string[];
+}
+
+/** Per-cell provenance (S17/S18): what was requested, what the host reported, and the config hash. */
+export interface CellProvenance {
+  readonly baselineId?: string;
+  readonly baselineCommit?: string;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly canonicalId: string;
+  readonly checkpoint?: string;
+  readonly runDate: string;
+  readonly thinkingRequested: string;
+  /** Host-reported effective thinking, or `"unknown"` when the host reports none. */
+  readonly effectiveThinking: string;
+  readonly capabilities: ModelCapabilities;
+  readonly configHash: string;
+  readonly hostVersion: string;
+  readonly sessionId: string;
+}
+
+/** One expanded matrix cell: a conversation (stable session id) plus its provenance (S17–S20). */
+export interface MatrixCellConfig extends CellProvenance {
+  readonly taskId: string;
+  readonly armId: ArmId;
+  readonly repetition: number;
+  readonly modelKey: string;
+  readonly providerModel: string;
+  readonly thinkingLevels: readonly string[];
+}
+
+/**
+ * Quota/cost exactly as the host reported it (S19). Absent fields stay `undefined` (unknown),
+ * never zero; `provenance` says whether anything was reported at all.
+ */
+export interface QuotaReport {
+  readonly provenance: "reported" | "unknown";
+  readonly field: "opencode.list_cost" | "cost" | "unreported";
+  /** Quota-attributed figure: `opencode.list_cost` when reported, else reported cost total. */
+  readonly quotaUsd: number | undefined;
+  readonly listCostUsd: number | undefined;
+  readonly costUsd: number | undefined;
+  readonly allowance: number | string | Readonly<Record<string, unknown>> | undefined;
+  readonly opencodeTokens: number | Readonly<Record<string, unknown>> | undefined;
+  readonly totalTokens: number | undefined;
+}
+
 export interface PlannedCell {
   readonly taskId: string;
   readonly armId: ArmId;
@@ -418,6 +491,8 @@ export interface RunPlan {
   readonly arms: readonly ArmDefinition[];
   readonly tasks: readonly AgentTask[];
   readonly cells: readonly PlannedCell[];
+  /** Matrix expansion aligned positionally with `cells`; absent on ordinary single-model plans. */
+  readonly matrixCells?: readonly MatrixCellConfig[];
 }
 
 export interface TokenUsage {
@@ -457,6 +532,23 @@ export interface ArgumentCounts {
   readonly commandTokens: Readonly<Record<string, number>>;
   /** Bash calls whose command contains a `cd` command word anywhere, and how many start with it. */
   readonly commandCd: { readonly calls: number; readonly first: number };
+}
+
+/**
+ * What a cell's bash calls were made of, read segment by segment instead of by first word only.
+ * Present on `CellMetrics` only when the cell ran at least one bash call.
+ */
+export interface ShellCommandMetrics {
+  /** Shell segments across every bash call (`cd x && rg y` is two). */
+  readonly segments: number;
+  /** Program word per segment, counted (`cd`, `rg`, `head`). Env assignments are stripped. */
+  readonly programs: Readonly<Record<string, number>>;
+  /** Calls holding a construct whose intent cannot be read (inline script, heredoc, unbalanced quote). */
+  readonly opaqueCalls: number;
+  /** Calls with a definite mutation signal (`sed -i`, `tee`, `patch`, a file redirect, a mutating git verb). */
+  readonly mutationCalls: number;
+  /** Opaque calls that could have mutated anything; never counted as a landed mutation. */
+  readonly possibleMutationCalls: number;
 }
 
 /**
@@ -546,6 +638,23 @@ export interface SearchAdoptionMetrics {
   readonly searchResolvedUnreported: number;
 }
 
+/**
+ * Per-request prompt-size growth for one cell, in provider-reported prompt tokens
+ * (`input + cacheRead + cacheWrite` of each assistant request; the same cache
+ * semantics as `cacheHitRatio`). Absent — never zeros — when the provider reported
+ * no usage for the cell (S7: "No representar valores desconocidos como cero").
+ */
+export interface ContextGrowth {
+  /** Assistant requests whose usage was reported. */
+  readonly requests: number;
+  /** Prompt tokens of the first reported request. */
+  readonly firstPromptTokens: number;
+  /** Prompt tokens of the last reported request. */
+  readonly lastPromptTokens: number;
+  /** `lastPromptTokens - firstPromptTokens` (tokens). */
+  readonly deltaTokens: number;
+}
+
 export interface CellMetrics {
   readonly turns: number;
   readonly directToolCalls: number;
@@ -555,13 +664,24 @@ export interface CellMetrics {
   readonly timeToFirstEditMs: number | undefined;
   /** Prompt accepted to the first `tool_execution_start`; undefined when no tool was called. */
   readonly timeToFirstToolMs: number | undefined;
-  /** Prompt accepted through the final settle, plus index preparation. */
+  /**
+   * Prompt accepted through the final settle, plus index preparation. Decomposition:
+   * `wallTimeMs = activeWallTimeMs + indexPrepMs` — do NOT sum `wallTimeMs` and
+   * `indexPrepMs` together, or the preparation is counted twice (S9).
+   */
   readonly wallTimeMs: number;
+  /** Prompt-to-settle window alone: `wallTimeMs - indexPrepMs`, never negative. */
+  readonly activeWallTimeMs?: number;
   /**
    * Time the runner spent building the arm's CodeGraph index before the prompt was accepted.
-   * Always present; zero for every arm that needs no index (A, C and D).
+   * Always present; zero for every arm that needs no index (A, C and D). Already included
+   * in `wallTimeMs`; see the decomposition on that field.
    */
   readonly indexPrepMs: number;
+  /** Prompt-token growth across reported assistant requests; absent when none reported usage. */
+  readonly contextGrowth?: ContextGrowth;
+  /** Delivered tool results whose text hash repeats an already-delivered result. */
+  readonly repeatedResultCount?: number;
   readonly toolCallsByName: Readonly<Record<string, number>>;
   /** Every direct tool call in the order it started, so a flow can be read and not guessed. */
   readonly toolSequence: readonly string[];
@@ -593,6 +713,8 @@ export interface CellMetrics {
   readonly preMutation?: PreMutationMetrics;
   /** Search-adoption counters; absent on records written before this instrumentation. */
   readonly searchAdoption?: SearchAdoptionMetrics;
+  /** Shell segmentation counters; absent when the cell ran no bash call or predates them. */
+  readonly shellCommands?: ShellCommandMetrics;
 }
 
 /** One finalized tool result: model-visible text bytes and a 16-hex SHA-256 prefix. */
@@ -600,6 +722,10 @@ export interface ToolResultSummary {
   readonly tool: string;
   readonly bytes: number;
   readonly hash: string;
+  /** True when the result came from a call inside another tool (CodeMode nested call). */
+  readonly nested: boolean;
+  /** UTF-8 bytes of `structuredContent` when the result carried one; absent otherwise. */
+  readonly structuredBytes?: number;
 }
 
 /** Default seed for the paired report's deterministic task-clustered bootstrap resampling. */
@@ -637,10 +763,14 @@ export interface VerifierResult {
   /** Set for tasks whose answer is a file set: how near the answer came, independent of pass/fail. */
   readonly score?: SetScore;
   /**
-   * Partial score in [0, 1]: fraction of target files byte-correct when the task names editable
-   * files, else fraction of probe subtests passed. Absent when the probe reported no test.
+   * Partial score in [0, 1]. Its quantity is named by `partialScoreSource` and the two must be
+   * read together: `gold-file-set` (recall of a set answer), `editable-files` (fraction of the
+   * task's editable files byte-correct), `tap-summary` (fraction of probe tests passed), or
+   * `subtests` (fraction of reported subtests passed). Absent when no partial score exists.
    */
   readonly partialScore?: number;
+  /** Which quantity `partialScore` is; see the union documented on `partialScore`. */
+  readonly partialScoreSource?: "gold-file-set" | "editable-files" | "tap-summary" | "subtests";
 }
 
 export type CellOutcome =
@@ -708,6 +838,12 @@ export interface CellResult {
   readonly configHash?: string;
   /** Present when the cell's answer named documents or settings; absent means nothing was named. */
   readonly evidence?: AnswerEvidence;
+  /** Host-reported quota for this cell (S19); absent on records predating quota capture. */
+  readonly quota?: QuotaReport;
+  /** Resolved model/thinking/config provenance (S17/S18); absent on older records. */
+  readonly provenance?: CellProvenance;
+  /** Stable per-conversation session id (S20); absent when the cell ran ephemeral. */
+  readonly sessionId?: string;
 }
 
 export type PilotStop = "completed" | "budget" | "attempts";

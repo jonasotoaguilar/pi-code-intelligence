@@ -79,6 +79,7 @@ import {
 import {
   extractSyntaxFactsFromSource,
   loadDefaultSyntaxBackend,
+  SYNTAX_MAX_SOURCE_BYTES,
   syntaxGrammarForPath,
   type SyntaxAstBackend,
   type SyntaxBackendLoader,
@@ -109,7 +110,46 @@ export { COMMENT_FACTS_PARSER, COMMENT_FACTS_PARSER_VERSION } from "./comment-in
 export const CIE_FACTS_PARSER = "cie-syntax";
 /** Default parser version; bump when backend/grammar/extraction semantics change. */
 export const CIE_FACTS_PARSER_VERSION = "v1";
+/**
+ * Bound on batched fact persistence during a refresh (T19/S50): freshly
+ * parsed persistable facts are accumulated and flushed via one store
+ * transaction per batch of this many facts, instead of one transaction per
+ * file. A refresh persisting N facts therefore runs at most
+ * ceil(N / CIE_FACT_BATCH_SIZE) fact-write transactions, plus the single
+ * `replaceManifest` transaction. Facts are flushed BEFORE the manifest
+ * publish (in their own transactions, never across the `replaceManifest`
+ * CAS boundary): if the publish is refused, the flushed facts remain
+ * unreferenced until GC grace expires — exactly as the previous per-file
+ * `putFact` behaviour left them — and never corrupt published state.
+ */
+export const CIE_FACT_BATCH_SIZE = 256;
 const FACTS_KIND = "syntax";
+
+/**
+ * Blob-facts kind for JS/TS syntax facts (F05): keyed by resolved grammar and
+ * the semantically relevant config (source cap) in addition to the parser +
+ * parser-version columns, mirroring `multilangFactsKind`. Files with no
+ * grammar use a deterministic `unsupported:<ext>` key so an extension change
+ * never reuses another grammar's facts. Identical bytes under different
+ * grammars therefore never share facts.
+ */
+function syntaxFactsKind(grammar: string | null, path: string, maxSourceBytes: number): string {
+  if (grammar !== null) return `${FACTS_KIND}:${grammar}:${maxSourceBytes}`;
+  const basename = path.slice(path.lastIndexOf("/") + 1);
+  const dot = basename.lastIndexOf(".");
+  const ext = dot > 0 ? basename.slice(dot).toLowerCase() : "";
+  return `${FACTS_KIND}:unsupported:${ext}`;
+}
+
+/**
+ * Persistable syntax facts (F05): content-determined outcomes only.
+ * Transient `grammar-unavailable` (backend/grammar not yet installed) is
+ * never persisted, so a later-installed grammar is used on the next refresh.
+ */
+function isPersistableSyntaxFacts(facts: SyntaxFileFacts): boolean {
+  if (facts.parseStatus === "unsupported-extension") return true;
+  return facts.parseStatus === "ok" || facts.parseStatus === "parser-failure" || facts.parseStatus === "too-large";
+}
 
 /** Parser identity for persisted multi-language syntax facts (slice 4). */
 export const CIE_MULTILANG_FACTS_PARSER = "cie-multilang-syntax";
@@ -407,20 +447,84 @@ async function deriveGitCommonDir(rootAbsolute: string): Promise<string | undefi
   return undefined;
 }
 
+function canonicalList(values: readonly string[] | undefined): string {
+  if (values === undefined) return "";
+  return JSON.stringify([...new Set(values)].sort());
+}
+
+/**
+ * Authorization/snapshot-shaping factors that change indexed content
+ * (F06/S46): authorized read roots, policy version, inclusions/exclusions,
+ * hidden-directory handling and indexing limits. Session/conversation
+ * identity and `allowedTools` are deliberately excluded — they do not
+ * change what a snapshot contains. Returns null when the caller supplied
+ * none of these factors, preserving the legacy key derivation (and its
+ * persisted manifests) for factor-free registrations.
+ */
+function scopeFactorsDigest(input: {
+  readonly authorizedScope?: AuthorizedScope;
+  readonly include?: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly excludeDirs?: readonly string[];
+  readonly includeHidden?: boolean;
+  readonly maxFiles?: number;
+  readonly maxBytes?: number;
+  readonly maxFileBytes?: number;
+}): string | null {
+  const hasScope = input.authorizedScope !== undefined;
+  const hasOptions =
+    input.include !== undefined ||
+    input.exclude !== undefined ||
+    input.excludeDirs !== undefined ||
+    input.includeHidden !== undefined ||
+    input.maxFiles !== undefined ||
+    input.maxBytes !== undefined ||
+    input.maxFileBytes !== undefined;
+  if (!hasScope && !hasOptions) return null;
+  const source = JSON.stringify([
+    input.authorizedScope?.policyVersion ?? "",
+    canonicalList(input.authorizedScope?.readRoots),
+    canonicalList(input.include),
+    canonicalList(input.exclude),
+    canonicalList(input.excludeDirs),
+    input.includeHidden === undefined ? "" : String(input.includeHidden),
+    input.maxFiles === undefined ? "" : String(input.maxFiles),
+    input.maxBytes === undefined ? "" : String(input.maxBytes),
+    input.maxFileBytes === undefined ? "" : String(input.maxFileBytes),
+  ]);
+  return sha256Hex(new TextEncoder().encode(source));
+}
+
 export async function deriveCieWorkspaceKey(input: {
   readonly root: string;
   readonly workspaceKey?: string;
   readonly worktreeKey?: string;
   readonly workspace?: WorkspaceIdentity;
+  readonly authorizedScope?: AuthorizedScope;
+  readonly include?: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly excludeDirs?: readonly string[];
+  readonly includeHidden?: boolean;
+  readonly maxFiles?: number;
+  readonly maxBytes?: number;
+  readonly maxFileBytes?: number;
 }): Promise<string> {
   const explicit = input.workspaceKey ?? input.worktreeKey;
+  const scopeDigest = scopeFactorsDigest(input);
   if (explicit !== undefined) {
+    // F06: an explicit key names the worktree, not the authorization. When
+    // scope factors are present they must be folded in, or a second caller
+    // under a different authorization would reuse the first caller's state.
+    if (scopeDigest !== null) {
+      return `cie-${sha256Hex(new TextEncoder().encode(`${explicit}\0${scopeDigest}`))}`;
+    }
     if (isValidManifestKey(explicit)) return explicit;
     return `cie-${sha256Hex(new TextEncoder().encode(explicit))}`;
   }
   const realRoot = await realpathOrResolved(input.root);
   const gitCommonDir = input.workspace?.gitCommonDir ?? (await deriveGitCommonDir(realRoot));
-  const source = `${input.workspace?.id ?? ""}\0${gitCommonDir ?? ""}\0${realRoot}`;
+  const base = `${input.workspace?.id ?? ""}\0${gitCommonDir ?? ""}\0${realRoot}`;
+  const source = scopeDigest !== null ? `${base}\0${scopeDigest}` : base;
   return `cie-${sha256Hex(new TextEncoder().encode(source))}`;
 }
 
@@ -473,7 +577,10 @@ interface WorkspaceState {
   debounceTimer: ReturnType<typeof setTimeout> | null;
   watcher: FSWatcher | null;
   watcherError: string | null;
-  dirtyPaths: Set<string>;
+  /** Path → change generation at which it was last noted; pruned only when a scan that started at/after that generation publishes. */
+  dirtyPaths: Map<string, number>;
+  /** Monotonic counter bumped by every `notePathChanged` (F08 generation tracking). */
+  changeGeneration: number;
 }
 
 export class CieIndexManager {
@@ -774,7 +881,8 @@ export class CieIndexManager {
       debounceTimer: null,
       watcher: null,
       watcherError: null,
-      dirtyPaths: new Set(),
+      dirtyPaths: new Map(),
+      changeGeneration: 0,
     };
     this.#states.set(key, state);
     this.#byRoot.set(resolve(input.root), key);
@@ -803,9 +911,11 @@ export class CieIndexManager {
     if (state === null) return false;
     if (relativePath !== undefined && relativePath.length > 0) {
       if (!validateWorkspaceRelativePath(relativePath)) return false;
-      state.dirtyPaths.add(relativePath);
+      state.changeGeneration += 1;
+      state.dirtyPaths.set(relativePath, state.changeGeneration);
     } else {
-      state.dirtyPaths.add("*");
+      state.changeGeneration += 1;
+      state.dirtyPaths.set("*", state.changeGeneration);
     }
     this.#scheduleDebounced(state);
     return true;
@@ -992,6 +1102,7 @@ export class CieIndexManager {
     const state = this.#resolve(workspace);
     if (state === null) return null;
     if (state.snapshot === null || state.queryWorkspace === null || state.manifestRevision === null) return null;
+    if (state.watcherError !== null) return null;
     if (state.freshness !== "fresh") return null;
     if (state.inFlight !== null || state.pendingRerun || state.debounceTimer !== null || state.dirtyPaths.size > 0) return null;
     if (this.#store === null) return null;
@@ -1135,18 +1246,24 @@ export class CieIndexManager {
         // Also match by store-relative form when the root spelling differs.
         const rel = String(filename).split(sep).join("/");
         const segments = rel.split("/");
-        if (segments.some((segment) => segment.startsWith("."))) return;
+        // F08: only `.git` internals are noise the snapshot always excludes.
+        // Other dot-prefixed segments (e.g. `.hidden-dir/`, `.config/`) are
+        // relevant paths on `includeHidden` workspaces and must reach the
+        // refresh, which applies snapshot policy itself.
+        if (segments.includes(".git")) return;
         this.notePathChanged(state.handle, rel);
       } else {
         this.notePathChanged(state.handle);
       }
     };
     let watcher: FSWatcher;
+    let recursiveUnavailable = false;
     try {
       watcher = watch(root, { recursive: true }, onEvent);
     } catch {
       try {
         watcher = watch(root, onEvent);
+        recursiveUnavailable = true;
       } catch (error) {
         state.watcherError = error instanceof Error ? error.message : String(error);
         return;
@@ -1158,7 +1275,12 @@ export class CieIndexManager {
       if (state.watcher === watcher) state.watcher = null;
     });
     state.watcher = watcher;
-    state.watcherError = null;
+    // F08: a non-recursive fallback can miss subdirectory changes, so it is
+    // never silently "watching": the degraded marker makes status report
+    // `cie-watcher-error:…`, the provider gate rescans per query, and
+    // `heldWorkspaceSnapshot` refuses reuse — bounded on-demand
+    // reconciliation instead of a periodic full scan.
+    state.watcherError = recursiveUnavailable ? "recursive-watch-unavailable" : null;
   }
 
   #refreshToGet(outcome: CieRefreshOutcome): CieGetSnapshotOutcome {
@@ -1210,6 +1332,14 @@ export class CieIndexManager {
     let result = await this.#refreshOnce(state, options);
     while (state.pendingRerun && !this.#closed) {
       state.pendingRerun = false;
+      // The rerun itself re-reads disk, superseding any debounced refresh
+      // scheduled for the same during-scan change (mirrors the explicit
+      // `refreshWorkspace` entry rule); changes noted during the rerun
+      // schedule a fresh timer of their own.
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
       // A rerun requested during the first pass re-reads disk; facts parsed by
       // the first pass are reused, so this costs a snapshot load, not a re-parse.
       result = await this.#refreshOnce(state, options);
@@ -1261,6 +1391,9 @@ export class CieIndexManager {
     const aborted = (): boolean =>
       options.signal?.aborted === true || this.#abort.signal.aborted || this.#closed;
     const previousSnapshot = state.snapshot;
+    // F08: generation at scan start. Changes noted after this point carry a
+    // higher generation and survive publish-pruning below, forcing a rerun.
+    const generationAtScanStart = state.changeGeneration;
 
     if (aborted()) return { status: "cancelled", snapshot: previousSnapshot };
     if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
@@ -1304,6 +1437,8 @@ export class CieIndexManager {
 
       const before = store.readManifest(state.handle.workspaceKey);
       const beforeByPath = new Map<string, string>();
+      // Base revision for optimistic-concurrency publish (F09d).
+      const baseRevision = before.status === "found" ? before.manifest.revision : 0;
       if (before.status === "found") {
         for (const e of before.manifest.entries) beforeByPath.set(e.path, e.contentHash);
       }
@@ -1315,24 +1450,45 @@ export class CieIndexManager {
       let reused = 0;
       let backend: SyntaxAstBackend | null | undefined;
       const grammarAvailable = new Map<string, boolean>();
+      // Batched fact persistence (T19/S50): accumulate persistable facts and
+      // flush in bounded batches of CIE_FACT_BATCH_SIZE, mirroring the
+      // already-batched replaceManifest. Flushes happen in their own
+      // transactions, always before (never across) the manifest CAS publish;
+      // a refused publish leaves unreferenced facts for GC grace, as before.
+      const pendingFacts: { path: string; contentHash: string; kind: string; payload: SyntaxFileFacts }[] = [];
+      const flushPendingFacts = (): void => {
+        if (pendingFacts.length === 0) return;
+        const batch = pendingFacts.splice(0, pendingFacts.length);
+        const results = store.putFactsBatch(batch.map((f) => ({ contentHash: f.contentHash, parser, parserVersion, kind: f.kind, payload: f.payload })));
+        batch.forEach((f, i) => {
+          const put = results[i];
+          if (put === undefined || put.status !== "stored") {
+            extraLimits.push(`cie-fact-not-cached:${f.path}:${put?.status === "invalid" ? put.reason : "unknown"}`);
+          }
+        });
+      };
 
       for (const entry of snapshot.entries) {
-        if (aborted()) return { status: "cancelled", snapshot: previousSnapshot };
-        if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
+        if (aborted()) { flushPendingFacts(); return { status: "cancelled", snapshot: previousSnapshot }; }
+        if (timedOut()) { flushPendingFacts(); return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot }; }
 
-        const existing = store.getFact({ contentHash: entry.contentHash, parser, parserVersion, kind: FACTS_KIND });
+        // Resolve the grammar BEFORE any fact lookup (F05): facts are keyed
+        // by grammar, so identical bytes renamed across grammars never reuse
+        // another grammar's facts.
+        const grammar = syntaxGrammarForPath(entry.path);
+        const basename = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+        const maxSourceBytes = state.snapshotOptions.maxFileBytes ?? SYNTAX_MAX_SOURCE_BYTES;
+        const factsKind = syntaxFactsKind(grammar, entry.path, maxSourceBytes);
+        const existing = store.getFact({ contentHash: entry.contentHash, parser, parserVersion, kind: factsKind });
         if (existing.status === "found") {
           const restored = asSyntaxFacts(existing.fact.payload, entry.path);
-          if (restored !== null) {
+          if (restored !== null && restored.grammar === grammar && (restored.parseStatus === "unsupported-extension" || restored.source.byteLength === entry.byteLength) && isPersistableSyntaxFacts(restored)) {
             factsByPath.set(entry.path, restored);
             reused += 1;
             continue;
           }
           extraLimits.push(`cie-fact-unusable:${entry.path}`);
         }
-
-        const grammar = syntaxGrammarForPath(entry.path);
-        const basename = entry.path.slice(entry.path.lastIndexOf("/") + 1);
         let facts: SyntaxFileFacts;
         if (grammar === null || CONFIG_BASENAMES.has(basename)) {
           facts = emptyFacts(entry.path, "unsupported-extension", `unsupported-extension: no syntax grammar for path "${entry.path}"; handled by caller`);
@@ -1365,17 +1521,39 @@ export class CieIndexManager {
         if (grammar !== null && facts.parseStatus !== "ok") {
           extraUnresolved.push(`${entry.path}: ${facts.parseStatus}`);
         }
-        const put = store.putFact({ contentHash: entry.contentHash, parser, parserVersion, kind: FACTS_KIND, payload: facts });
-        if (put.status !== "stored") {
-          extraLimits.push(`cie-fact-not-cached:${entry.path}:${put.status === "invalid" ? put.reason : "unknown"}`);
+        if (isPersistableSyntaxFacts(facts)) {
+          pendingFacts.push({ path: entry.path, contentHash: entry.contentHash, kind: factsKind, payload: facts });
+          if (pendingFacts.length >= CIE_FACT_BATCH_SIZE) flushPendingFacts();
         }
       }
 
+      flushPendingFacts();
       if (aborted()) return { status: "cancelled", snapshot: previousSnapshot };
       if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
 
       const entries = snapshot.entries.map((e) => ({ path: e.path, contentHash: e.contentHash, sizeBytes: e.byteLength }));
-      const replaced = store.replaceManifest(state.handle.workspaceKey, entries);
+      let replaced = store.replaceManifest(state.handle.workspaceKey, entries, { expectedRevision: baseRevision });
+      if (replaced.status === "conflict") {
+        // Another writer published while we scanned (F09d). If it published
+        // exactly our entries, adopt its revision; otherwise refuse rather
+        // than overwrite the newer manifest with this stale scan.
+        const current = store.readManifest(state.handle.workspaceKey);
+        const identical = current.status === "found"
+          && current.manifest.entries.length === entries.length
+          && entries.every((e) => {
+            const prev = current.manifest.entries.find((x) => x.path === e.path);
+            return prev !== undefined && prev.contentHash === e.contentHash && prev.sizeBytes === e.sizeBytes;
+          });
+        if (identical && current.status === "found") {
+          replaced = { status: "stored", revision: current.manifest.revision };
+        } else {
+          if (previousSnapshot !== null) {
+            state.freshness = "stale";
+            state.staleReasons = ["manifest-revision-conflict"];
+          }
+          return { status: "unavailable", reason: "manifest-conflict", detail: `manifest revision changed during refresh (base ${baseRevision}, current ${replaced.revision}); refusing stale publish`, snapshot: previousSnapshot };
+        }
+      }
       if (replaced.status !== "stored") {
         return { status: "unavailable", reason: "manifest-replace-failed", detail: replaced.reason, snapshot: previousSnapshot };
       }
@@ -1404,7 +1582,14 @@ export class CieIndexManager {
       state.limits = [...limits];
       state.unresolved = [...unresolved];
       state.lastRefreshedAt = snapshot.loadedAt;
-      state.dirtyPaths.clear();
+      // F08: prune only changes noted at/before this scan started. A change
+      // received during the scan (higher generation) may not be reflected in
+      // the just-loaded snapshot, so it stays dirty and the refresh loop
+      // reruns instead of the change being silently dropped by `clear()`.
+      for (const [path, generation] of state.dirtyPaths) {
+        if (generation <= generationAtScanStart) state.dirtyPaths.delete(path);
+      }
+      if (state.dirtyPaths.size > 0) state.pendingRerun = true;
 
       if (this.#options.watch === true) this.#ensureWatching(state);
 

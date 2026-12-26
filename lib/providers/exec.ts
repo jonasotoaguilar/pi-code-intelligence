@@ -16,6 +16,10 @@ import type { CommandRequest, CommandResult, CommandRunner } from "../../contrac
 
 export const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const KILL_ESCALATION_MS = 500;
+/** Hard cap on waiting after cancellation begins: SIGTERM, then SIGKILL at
+ * {@link KILL_ESCALATION_MS}, then resolve no later than this even if a
+ * descendant keeps the stdio pipes open and `close` never fires. */
+export const CANCEL_HARD_CAP_MS = KILL_ESCALATION_MS + 500;
 
 const INHERITED_ENV_KEYS = [
   "PATH",
@@ -71,11 +75,25 @@ export function createCommandRunner(options: CommandRunnerOptions = {}): Command
         let settled = false;
         let timer: NodeJS.Timeout | undefined;
         let escalation: NodeJS.Timeout | undefined;
+        let hardCap: NodeJS.Timeout | undefined;
         let child: ReturnType<typeof spawn> | undefined;
+        // Leader lifetime is tracked separately from the process group: the
+        // leader may exit while a descendant still holds stdout/stderr open,
+        // delaying `close` indefinitely. Cancellation must still reach the
+        // group (whose id is the leader pid) in that state.
+        let leaderExited = false;
+        let leaderExitCode: number | null = null;
+        let leaderSignal: NodeJS.Signals | null = null;
+        let cancelling = false;
+        let cancelSignal: NodeJS.Signals | null = null;
 
-        const killTree = (signal: NodeJS.Signals): void => {
-          if (child === undefined || child.exitCode !== null) return;
+        const signalGroup = (signal: NodeJS.Signals): void => {
+          if (child === undefined) return;
+          cancelSignal = signal;
           // POSIX: signal the whole process group so grandchildren (npm test → workers) stop too.
+          // Deliberately NOT gated on the leader still running: after it exits
+          // the group (and its pipes) can outlive it. On win32 there is no
+          // process-group signalling here, so degrade to the leader only.
           if (process.platform !== "win32" && child.pid !== undefined) {
             try {
               process.kill(-child.pid, signal);
@@ -84,21 +102,31 @@ export function createCommandRunner(options: CommandRunnerOptions = {}): Command
               // Group may already be gone or unavailable; fall back to the direct child.
             }
           }
-          try {
-            child.kill(signal);
-          } catch {
-            // Already exited between the check and the signal.
+          if (!leaderExited) {
+            try {
+              child.kill(signal);
+            } catch {
+              // Already exited between the check and the signal.
+            }
           }
         };
         const kill = (): void => {
-          if (child === undefined || child.exitCode !== null) {
-            return;
-          }
-          killTree("SIGTERM");
+          if (cancelling || settled) return;
+          cancelling = true;
+          signalGroup("SIGTERM");
           escalation = setTimeout(() => {
-            killTree("SIGKILL");
+            signalGroup("SIGKILL");
           }, KILL_ESCALATION_MS);
           escalation.unref();
+          hardCap = setTimeout(() => {
+            // The pipes never closed (a descendant is ignoring signals or the
+            // group is unreachable): stop reading, drop the streams, and
+            // resolve with the leader's own exit reporting rather than hang.
+            try { child?.stdout?.destroy(); } catch { /* already closed */ }
+            try { child?.stderr?.destroy(); } catch { /* already closed */ }
+            finish(leaderExitCode, leaderSignal ?? cancelSignal);
+          }, CANCEL_HARD_CAP_MS);
+          hardCap.unref();
         };
 
         const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
@@ -111,6 +139,9 @@ export function createCommandRunner(options: CommandRunnerOptions = {}): Command
           }
           if (escalation !== undefined) {
             clearTimeout(escalation);
+          }
+          if (hardCap !== undefined) {
+            clearTimeout(hardCap);
           }
           request.signal?.removeEventListener("abort", onAbort);
           resolveResult({
@@ -179,6 +210,11 @@ export function createCommandRunner(options: CommandRunnerOptions = {}): Command
         child.on("error", (error: Error) => {
           spawnErrorCode = (error as { code?: string }).code ?? "spawn-failure";
           finish(null, null);
+        });
+        child.on("exit", (code, signal) => {
+          leaderExited = true;
+          leaderExitCode = code;
+          leaderSignal = signal;
         });
         child.on("close", (code, signal) => {
           finish(code, signal);
