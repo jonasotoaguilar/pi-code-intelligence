@@ -12,6 +12,7 @@
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 
 import Type from "typebox";
@@ -160,6 +161,17 @@ describe("(4) prepareLoadout as a metadata seam", () => {
       Buffer.byteLength(JSON.stringify(Type.Object({})), "utf8"),
       "the neighbor's empty-object parameters measure exactly their serialized JSON",
     );
+    assert.equal(
+      meta.parametersHash,
+      createHash("sha256").update(JSON.stringify(Type.Object({})), "utf8").digest("hex"),
+      "the neighbor's parameters digest is over exactly that serialized JSON",
+    );
+    // No raw schema enters the record: the captured declaration object carries no
+    // `parameters`/`outputSchema` fields of its own — only keys, sizes and digests (named
+    // absence asserted, unrelated record keys not pinned).
+    assert.equal("parameters" in meta, false, "no raw parameters object is recorded");
+    assert.equal("outputSchema" in meta, false, "no raw outputSchema object is recorded");
+    assert.equal("parameters" in read, false, "no raw parameters object is recorded for read either");
     assert.equal(typeof request?.systemPromptBytes, "number", "full leading prompt size is recorded");
     assert.ok((request?.systemPromptBytes ?? 0) > 0);
     assert.ok(

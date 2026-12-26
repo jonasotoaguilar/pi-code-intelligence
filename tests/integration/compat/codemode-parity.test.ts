@@ -304,6 +304,14 @@ const e2 = await api("edit");
 text("APIEDIT>>>" + typeof e2 + ">>>" + String(e2).includes("tools.edit(args:"));
 const entry = ALL_TOOLS.find((tool) => tool && tool.name === "search");
 text("ALLSEARCH>>>" + (entry ? Object.keys(entry).sort().join(",") : "missing"));
+const entryRead = ALL_TOOLS.find((tool) => tool && tool.name === "read");
+text("ALLREAD>>>" + (entryRead ? Object.keys(entryRead).sort().join(",") : "missing"));
+const entryEdit = ALL_TOOLS.find((tool) => tool && tool.name === "edit");
+text("ALLEDIT>>>" + (entryEdit ? Object.keys(entryEdit).sort().join(",") : "missing"));
+for (const name of ["search", "read", "edit"]) {
+  const d = await describeTool(name);
+  text("DESC" + name.toUpperCase() + ">>>" + typeof d + ">>>" + String(d).includes("codemode tool declaration:") + ">>>" + String(d).includes(name + "(args:"));
+}
 `;
     const run = await runCase({
       label: "codemode-discovery",
@@ -318,6 +326,17 @@ text("ALLSEARCH>>>" + (entry ? Object.keys(entry).sort().join(",") : "missing"))
     assert.ok(sectionOf(result, "APISEARCH").startsWith("string>>>true>>>true"), `search discovery declaration shape: ${sectionOf(result, "APISEARCH")}`);
     assert.ok(sectionOf(result, "APIREAD").startsWith("string>>>true"), `read discovery declaration shape: ${sectionOf(result, "APIREAD")}`);
     assert.ok(sectionOf(result, "APIEDIT").startsWith("string>>>true"), `edit discovery declaration shape: ${sectionOf(result, "APIEDIT")}`);
-    assert.equal(sectionOf(result, "ALLSEARCH").trim(), "description,name", "ALL_TOOLS entries carry only name and description to scripts");
+    // Prefix, not equality: enough script output makes the host split the result into paged
+    // text blocks, inserting its own marker after a section — layout is not pinned here.
+    assert.ok(sectionOf(result, "ALLSEARCH").startsWith("description,name"), "ALL_TOOLS entries carry only name and description to scripts");
+    assert.ok(sectionOf(result, "ALLREAD").startsWith("description,name"), "ALL_TOOLS read entry likewise");
+    assert.ok(sectionOf(result, "ALLEDIT").startsWith("description,name"), "ALL_TOOLS edit entry likewise");
+    for (const marker of ["DESCSEARCH", "DESCREAD", "DESCEDIT"]) {
+      const name = marker.slice(4).toLowerCase();
+      assert.ok(
+        sectionOf(result, marker).startsWith("string>>>true>>>true"),
+        `describeTool(${name}) returns the fenced codemode declaration naming ${name}(args: ${sectionOf(result, marker)}`,
+      );
+    }
   });
 });
