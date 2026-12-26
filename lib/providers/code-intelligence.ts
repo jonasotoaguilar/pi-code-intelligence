@@ -57,7 +57,7 @@
  * only clears this provider's own caches.
  */
 
-import { access, readFile } from "node:fs/promises";
+import { access, lstat, readdir, readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type {
   Evidence,
@@ -80,6 +80,7 @@ import type { StructuralProvider } from "../../contracts/ports.ts";
 import type { RequestContext } from "../../contracts/workspace.ts";
 import { readSourceRange, verifySourceRange } from "../workspace/source.ts";
 import {
+  SNAPSHOT_DEFAULT_EXCLUDE_DIRS,
   loadWorkspaceSnapshot,
   type SnapshotLoader,
   type SnapshotLoadOutcome,
@@ -218,6 +219,15 @@ const RESOLVER_CONFIG_BASENAMES: ReadonlySet<string> = new Set(["package.json", 
 const EMPTY_MULTILANG_FACTS: ReadonlyMap<string, MultilangSyntaxFileFacts> = new Map();
 const NO_PENDING = { added: 0, modified: 0, removed: 0 } as const;
 
+interface FileFingerprint { readonly size: number; readonly mtimeMs: number; readonly ctimeMs: number; readonly ino: number }
+interface DirFingerprint { readonly mtimeMs: number; readonly ctimeMs: number; readonly ino: number; readonly names: readonly string[] }
+/** Stat-only fingerprint of the indexed files plus every visited directory listing; no file bytes are read to revalidate. */
+interface WorkspaceFingerprint {
+  readonly root: string;
+  readonly files: ReadonlyMap<string, FileFingerprint>;
+  readonly dirs: ReadonlyMap<string, DirFingerprint>;
+}
+
 interface CachedWorkspace {
   readonly snapshot: WorkspaceSnapshot;
   readonly ws: CieQueryWorkspace;
@@ -231,6 +241,8 @@ interface CachedWorkspace {
   readonly diskHeadToken?: string;
   /** Store manifest revision this entry was built from (manager-backed builds only); a moved store revision forces a rebuild. */
   readonly managerRevision?: number;
+  /** Bounded stat fingerprint captured at build (manager-less builds only); a cache hit is served only while it still matches. */
+  readonly freshnessFingerprint?: WorkspaceFingerprint;
   /** Lazily built ADR-0018 in-memory fielded lexical index for this entry (gate-on only). */
   lexical?: CachedLexical;
 }
@@ -875,6 +887,76 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
     };
   }
 
+  function absFromRel(root: string, rel: string): string {
+    return rel === "" ? root : join(root, ...rel.split("/"));
+  }
+
+  /**
+   * Captures the manager-less freshness fingerprint for a freshly built
+   * snapshot: one `lstat` per indexed file plus, for every directory the
+   * snapshot scope visits (same excluded/hidden pruning as the loader),
+   * its stat and sorted entry-name listing. An added file changes its
+   * parent listing; a new directory changes its parent listing; a
+   * modified/deleted indexed file changes its file stat. Returns
+   * `undefined` when the workspace cannot be fingerprinted consistently
+   * with the snapshot just built (e.g. a file changed size mid-build) —
+   * such an entry is then never served from cache (S35/S28).
+   */
+  async function captureFingerprint(snapshot: WorkspaceSnapshot): Promise<WorkspaceFingerprint | undefined> {
+    try {
+      const root = snapshot.root;
+      const excludeDirNames = new Set(options.excludeDirs ?? SNAPSHOT_DEFAULT_EXCLUDE_DIRS);
+      const includeHidden = options.includeHidden ?? false;
+      const dirs = new Map<string, DirFingerprint>();
+      const walk = async (rel: string): Promise<void> => {
+        const abs = absFromRel(root, rel);
+        const st = await lstat(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(`fingerprint root/dir not a directory: ${rel}`);
+        const names = (await readdir(abs)).sort();
+        dirs.set(rel, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, names });
+        for (const name of names) {
+          if (excludeDirNames.has(name)) continue;
+          if (!includeHidden && name.startsWith(".")) continue;
+          const childRel = rel === "" ? name : `${rel}/${name}`;
+          const childStat = await lstat(absFromRel(root, childRel)).catch(() => null);
+          if (childStat !== null && childStat.isDirectory() && !childStat.isSymbolicLink()) await walk(childRel);
+        }
+      };
+      await walk("");
+      const files = new Map<string, FileFingerprint>();
+      for (const entry of snapshot.entries) {
+        const st = await lstat(absFromRel(root, entry.path));
+        if (!st.isFile() || st.isSymbolicLink() || st.size !== entry.byteLength) return undefined;
+        files.set(entry.path, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino });
+      }
+      return { root, files, dirs };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Stat-only revalidation: `dirs + files` lstats and one readdir per visited directory, zero reads/hashes/parses. */
+  async function fingerprintIntact(fp: WorkspaceFingerprint): Promise<boolean> {
+    try {
+      for (const [rel, dir] of fp.dirs) {
+        const abs = absFromRel(fp.root, rel);
+        const st = await lstat(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) return false;
+        if (st.ino !== dir.ino || st.mtimeMs !== dir.mtimeMs || st.ctimeMs !== dir.ctimeMs) return false;
+        const names = (await readdir(abs)).sort();
+        if (names.length !== dir.names.length || names.some((n, i) => n !== dir.names[i])) return false;
+      }
+      for (const [path, file] of fp.files) {
+        const st = await lstat(absFromRel(fp.root, path));
+        if (!st.isFile() || st.isSymbolicLink()) return false;
+        if (st.ino !== file.ino || st.size !== file.size || st.mtimeMs !== file.mtimeMs || st.ctimeMs !== file.ctimeMs) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function ensure(ctx: RequestContext, forceRefresh = false): Promise<EnsureResult> {
     const pre = precheck(ctx);
     if (pre !== null) return pre;
@@ -904,8 +986,17 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           : hit.diskHeadToken === diskToken;
         if (tokenOk) {
           if (indexManager === undefined) {
-            return { kind: "ready", entry: hit };
-          }
+            // Manager-less freshness gate (S35): serve the cached snapshot
+            // only while its stat fingerprint still proves it matches the
+            // workspace. A missing/unprovable or mismatched fingerprint
+            // falls through to a full rebuild — stale evidence is never
+            // served as current, and no `complete-within-scope` claim is
+            // ever made for an unproven snapshot (S28). Unchanged code
+            // costs only lstats + directory listings, never a reload.
+            if (hit.freshnessFingerprint !== undefined && await fingerprintIntact(hit.freshnessFingerprint)) {
+              return { kind: "ready", entry: hit };
+            }
+          } else {
           // Manager-backed gate: a manager-side refresh/change (watcher,
           // mutation note, poll, or another session committing to the shared
           // store) moves the store manifest revision, or leaves the
@@ -928,12 +1019,13 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
             wsStatus.freshness === "stale" ||
             watcherDegraded ||
             (hit.managerRevision !== undefined && storeRevision !== null && storeRevision !== hit.managerRevision);
-          if (!managerMoved) {
-            return { kind: "ready", entry: hit };
+            if (!managerMoved) {
+              return { kind: "ready", entry: hit };
+            }
+            // A dead/failed watcher cannot vouch for held bytes: rebuild rather than reusing the held snapshot.
+            allowHeldReuse = !watcherDegraded;
+            heldHitToken = hit.diskHeadToken ?? "";
           }
-          // A dead/failed watcher cannot vouch for held bytes: rebuild rather than reusing the held snapshot.
-          allowHeldReuse = !watcherDegraded;
-          heldHitToken = hit.diskHeadToken ?? "";
         }
       }
     }
@@ -969,9 +1061,16 @@ export function createCodeIntelligenceProvider(options: CodeIntelligenceProvider
           detail: `code-intelligence snapshot HEAD changed during build (3 attempts, last ${beforeToken} -> ${afterToken}); refusing to cache a mismatched snapshot`,
         };
       }
+      // Manager-less entries capture their freshness fingerprint now (once
+      // per build, not per search); manager-backed entries keep the
+      // existing watcher/revision gate untouched.
+      const freshnessFingerprint = indexManager === undefined
+        ? await captureFingerprint(enriched.snapshot)
+        : undefined;
       const stamped: CachedWorkspace = {
         ...enriched,
         diskHeadToken: beforeToken !== "" ? beforeToken : afterToken,
+        ...(freshnessFingerprint !== undefined ? { freshnessFingerprint } : {}),
       };
       noteObservedLanguages(stamped.snapshot);
       cacheSet(key, stamped);
