@@ -82,6 +82,21 @@ const NATIVE: ArmDefinition = {
   backendTools: [],
 };
 
+/**
+ * S20 baseline A-CM: vanilla Pi plus the CodeMode equivalent surface. It is arm A's exact
+ * native surface (whose tool list already selects `codemode`) under its own id, so a report
+ * never merges the A and A-CM cells.
+ */
+const VANILLA_CODEMODE: ArmDefinition = {
+  id: "A-CM",
+  label: "vanilla-pi-codemode",
+  summary: "Vanilla Pi with the CodeMode equivalent surface (arm A alias): no extension, native tools only.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+};
+
 const CONVENTIONAL: ArmDefinition = {
   id: "B",
   label: "conventional-codegraph",
@@ -1119,6 +1134,53 @@ const PRODUCT_SEARCH_HIDDEN: ArmDefinition = {
 
 export const HIDE_TOOLS_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_HIDDEN];
 
+/**
+ * S20 baseline B (best validated configuration): arm S's exact surface under its own id, so
+ * promotion is a one-row change in {@link BASELINE_ARMS} and never a merged S/B report group.
+ * The pre-existing arm B (conventional CodeGraph) keeps its recorded meaning untouched; the
+ * baseline namespace is distinct from it.
+ */
+const BEST_VALIDATED: ArmDefinition = {
+  id: "BV",
+  label: "best-validated",
+  summary:
+    "Best validated configuration (S20 baseline B): the frozen validated S surface under its own id.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...PRODUCT_SURFACE_TOOLS],
+  backendTools: ["search"],
+  integration: { mode: "replacement", replaceTools: ["bash"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+
+/**
+ * The six S20 baselines as one explicit table. Each row aliases an existing arm definition
+ * (no duplicated runner logic); S0 records its pinned checkout commit instead of managing
+ * checkouts, and B points at the validated surface until a promotion changes this row.
+ */
+export type BaselineId = "A" | "A-CM" | "S" | "S0" | "C" | "B";
+
+export interface BaselineArm {
+  readonly baselineId: BaselineId;
+  readonly arm: ArmDefinition;
+  readonly note: string;
+}
+
+export const BASELINE_ARMS: readonly BaselineArm[] = [
+  { baselineId: "A", arm: NATIVE, note: "vanilla Pi" },
+  { baselineId: "A-CM", arm: VANILLA_CODEMODE, note: "vanilla Pi + CodeMode equivalent surface (A alias, own id)" },
+  { baselineId: "S", arm: PRODUCT_SEARCH, note: "current plugin frozen (HEAD shipped defaults)" },
+  { baselineId: "S0", arm: BASELINE_PRODUCT_SEARCH, note: `previous best version in an isolated checkout at ${BASELINE_PACKAGE_COMMIT} via --baseline-package-root` },
+  { baselineId: "C", arm: EXPLORE, note: "candidate (this checkout's explore arm)" },
+  { baselineId: "B", arm: BEST_VALIDATED, note: "best validated configuration; currently the validated S surface" },
+];
+
+export function baselineArmById(id: BaselineId): BaselineArm {
+  const row = BASELINE_ARMS.find((candidate) => candidate.baselineId === id);
+  if (row === undefined) throw new Error(`unknown baseline ${id}`);
+  return row;
+}
+
 export const K_ARMS: readonly ArmDefinition[] = [K0, K1, K2, K3];
 
 /**
@@ -1156,6 +1218,8 @@ export function armById(id: ArmId): ArmDefinition {
     ...HIDE_TOOLS_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
+    VANILLA_CODEMODE,
+    BEST_VALIDATED,
     ...K_ARMS,
   ].find((candidate) => candidate.id === id);
   if (arm === undefined) {
@@ -1220,6 +1284,7 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // and its older config schema knows none of the new gate keys.
   if (arm.id === BASELINE_PRODUCT_SEARCH.id) return {};
   if (
+    arm.id === BEST_VALIDATED.id ||
     arm.id === PRODUCT_SEARCH.id ||
     arm.id === PRODUCT_SEARCH_ONLY.id ||
     arm.id === "QB" ||

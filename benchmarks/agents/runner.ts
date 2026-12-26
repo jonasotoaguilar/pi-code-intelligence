@@ -37,8 +37,16 @@ import {
 import {
   COUNTERBALANCE_RULE,
   DEFAULT_SUITE,
+  MATRIX_NAMES,
   SUITE_NAMES,
+  buildMatrixPlan,
   buildPlan,
+  effectiveThinkingOf,
+  expandMatrix,
+  extractQuota,
+  formatMatrixPlan,
+  modelByProviderModel,
+  modelSubstitutionRefusal,
   evaluateLaunch,
   formatPlan,
   repetitionsRefusal,
@@ -60,6 +68,7 @@ import type {
   CellOutcome,
   CellResult,
   IndexPreparation,
+  MatrixCellConfig,
   ObservedRecord,
   PilotAggregate,
   PilotStop,
@@ -356,20 +365,29 @@ export function validateBaselinePackageRoot(
   return { root: resolvedRoot, extensionPath, commit };
 }
 
-function rpcArguments(options: PilotOptions, arm: ArmDefinition, agentDir: string): string[] {
-  const args = ["--mode", "rpc", "--no-session"];
+function rpcArguments(options: PilotOptions, arm: ArmDefinition, agentDir: string, config?: MatrixCellConfig): string[] {
+  // A matrix cell is one conversation: a stable per-cell session id, never per-request
+  // and never shared across conversations (S20). Ordinary plans stay ephemeral.
+  const args = config === undefined ? ["--mode", "rpc", "--no-session"] : ["--mode", "rpc", "--session-id", config.sessionId];
   // Project trust is granted through the host's documented one-run override: per-arm for arms
   // that need it (autoTest/static lint execute only in a trusted workspace), or for every arm
   // when a run aligns trust explicitly with --approve-workspaces.
   if (arm.trustedWorkspace === true || options.approveWorkspaces === true) {
     args.push("--approve");
   }
-  args.push("--agent-dir", agentDir, "--model", options.plan.model);
-  if (options.plan.provider !== undefined) {
-    args.push("--provider", options.plan.provider);
-  }
-  if (options.plan.thinking !== undefined) {
-    args.push("--thinking", options.plan.thinking);
+  if (config === undefined) {
+    args.push("--agent-dir", agentDir, "--model", options.plan.model);
+    if (options.plan.provider !== undefined) {
+      args.push("--provider", options.plan.provider);
+    }
+    if (options.plan.thinking !== undefined) {
+      args.push("--thinking", options.plan.thinking);
+    }
+  } else {
+    args.push("--agent-dir", agentDir, "--model", config.modelId, "--provider", config.provider);
+    if (config.thinkingRequested !== "default") {
+      args.push("--thinking", config.thinkingRequested);
+    }
   }
   args.push("--tools", arm.tools.join(","));
   for (const extension of armExtensionPaths(arm, PACKAGE_ROOT, options.env, options.baselinePackageRoot)) {
@@ -392,6 +410,8 @@ interface CellRun {
   readonly task: AgentTask;
   readonly arm: ArmDefinition;
   readonly runId: string;
+  /** Matrix configuration for this conversation cell, when the plan is a matrix plan. */
+  readonly config?: MatrixCellConfig;
   /** 0-based repetition index, copied into the recorded cell so the record can pair repetitions. */
   readonly repetition: number;
   /** True once a previous cell in this run has run; the provider cache is shared across cells. */
@@ -478,7 +498,7 @@ async function runCell(
   options: PilotOptions,
   deps: PilotDependencies,
 ): Promise<CellExecution> {
-  const { task, arm, runId, repetition, warmCache } = cell;
+  const { task, arm, runId, repetition, warmCache, config } = cell;
   const startedAtMs = deps.now();
   let finishedAtMs = startedAtMs;
   let outcome: CellOutcome = "error";
@@ -492,6 +512,7 @@ async function runCell(
   let ownership: ToolOwnership = unknownOwnership();
   let ownershipChecked = false;
   let ownershipFailures: readonly string[] | undefined;
+  let sessionStatsForQuota: unknown;
 
   try {
     const refusedPolicy = unappliedPolicy(arm);
@@ -524,7 +545,7 @@ async function runCell(
     const promptAtMs = deps.now();
     const child = deps.launch({
       command: options.env[PI_BIN_ENV] ?? DEFAULT_PI_BIN,
-      args: rpcArguments(options, arm, agentDir),
+      args: rpcArguments(options, arm, agentDir, config),
       cwd: prepared.worktree,
       // An arm that states an environment gets it, merged over the runner's own. Only the
       // replacement arm states one, because registration is decided from the host's environment.
@@ -638,6 +659,7 @@ async function runCell(
       }
       if (record.type === "response" && record["command"] === "get_session_stats") {
         stats = record["data"];
+        sessionStatsForQuota = record["data"]; 
         statsResolve?.();
       }
     });
@@ -713,8 +735,18 @@ async function runCell(
       // it should have written, instead of passing because the run failed for another reason.
       assessCellOwnership(undefined);
     }
+    // Never silently substitute a model (S17): a host-resolved provider/model that differs
+    // from the requested table row fails the cell instead of being measured as requested.
+    let substitutionRefusal: string | undefined;
+    if (config !== undefined) {
+      const requested = modelByProviderModel(config.providerModel);
+      if (requested !== undefined) {
+        substitutionRefusal = modelSubstitutionRefusal(requested, records);
+        if (substitutionRefusal !== undefined) errors.push(substitutionRefusal);
+      }
+    }
     outcome =
-      missingTools !== undefined || ownershipFailures !== undefined
+      missingTools !== undefined || ownershipFailures !== undefined || substitutionRefusal !== undefined
         ? "error"
         : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
   } catch (error) {
@@ -750,9 +782,9 @@ async function runCell(
     armId: arm.id,
     repetition,
     armFeatures: arm.features,
-    model: options.plan.model,
-    provider: options.plan.provider,
-    thinking: options.plan.thinking,
+    model: config?.modelId ?? options.plan.model,
+    provider: config?.provider ?? options.plan.provider,
+    thinking: config?.thinkingRequested ?? options.plan.thinking,
     hostVersion: deps.hostVersion(),
     fixtureCommit: prepared?.fixtureCommit ?? "unknown",
     prompt: task.prompt,
@@ -774,6 +806,16 @@ async function runCell(
         : (options.baselinePackageRoot === undefined ? "(unset: --baseline-package-root required)" : resolve(options.baselinePackageRoot)),
     configHash: agentConfigHashForArm(arm),
     ...(evidence === undefined ? {} : { evidence }),
+    quota: extractQuota({ records, sessionStats: sessionStatsForQuota }),
+    ...(config === undefined
+      ? {}
+      : {
+          sessionId: config.sessionId,
+          provenance: {
+            ...config,
+            effectiveThinking: effectiveThinkingOf(records, sessionStatsForQuota),
+          },
+        }),
   };
   return { cell: result, records };
 }
@@ -899,7 +941,7 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
     writeJson(attemptsPath, attempts);
 
     const execution = await runCell(
-      { task, arm, runId, repetition: planned.repetition, warmCache: results.length > 0 },
+      { task, arm, runId, repetition: planned.repetition, warmCache: results.length > 0, ...(options.plan.matrixCells?.[index] === undefined ? {} : { config: options.plan.matrixCells[index] }) },
       options,
       deps,
     );
@@ -965,10 +1007,12 @@ interface ParsedArguments extends LaunchOptions {
   readonly arms?: readonly string[];
   /** Persist raw RPC records JSONL next to each cell; default off. */
   readonly keepRaw?: boolean;
+  /** Named multi-model matrix to expand (S17-S20); dry-run prints it without spending quota. */
+  readonly matrix?: string;
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>] [--baseline-package-root <checkout at 4f48aec>] [--approve-workspaces]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] [--matrix <primary|multi-model|thinking>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>] [--baseline-package-root <checkout at 4f48aec>] [--approve-workspaces]",
   "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>] [--baseline-package-root <path>] [--approve-workspaces]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>; arm S0 needs --baseline-package-root, HEAD is never substituted)",
 ].join("\n");
@@ -989,6 +1033,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let keepRaw = false;
   let baselinePackageRoot: string | undefined;
   let approveWorkspaces = false;
+  let matrix: string | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -1015,6 +1060,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
       case "--provider":
       case "--thinking":
       case "--suite":
+      case "--matrix":
       case "--out": {
         if (value === undefined) {
           return `${flag} needs a value`;
@@ -1027,6 +1073,8 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
           thinking = value;
         } else if (flag === "--suite") {
           suite = value;
+        } else if (flag === "--matrix") {
+          matrix = value;
         } else {
           outDir = value;
         }
@@ -1100,6 +1148,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(keepRaw ? { keepRaw: true } : {}),
     ...(baselinePackageRoot === undefined ? {} : { baselinePackageRoot }),
     ...(approveWorkspaces ? { approveWorkspaces: true } : {}),
+    ...(matrix === undefined ? {} : { matrix }),
   };
 }
 
@@ -1123,6 +1172,57 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     );
     context.writeError(USAGE);
     return EXIT_REFUSED;
+  }
+
+  // Matrix mode (S17-S20): expand the named matrix into provenance-carrying cells. A dry run
+  // prints the expansion and launches nothing; a live run executes the aligned matrix plan.
+  if (parsed.matrix !== undefined) {
+    let matrix;
+    try {
+      matrix = expandMatrix({
+        name: parsed.matrix,
+        tasks: suite.tasks,
+        hostVersion: context.deps.hostVersion(),
+        runDate: new Date().toISOString().slice(0, 10),
+        ...(parsed.repetitions === undefined ? {} : { repetitions: parsed.repetitions }),
+      });
+    } catch (error) {
+      context.writeError(error instanceof Error ? error.message : String(error));
+      context.writeError(`known matrices: ${MATRIX_NAMES.join(", ")}`);
+      context.writeError(USAGE);
+      return EXIT_REFUSED;
+    }
+    for (const line of formatMatrixPlan(matrix)) context.write(line);
+    context.write("dry run: no process was started");
+    if (parsed.dryRun) return 0;
+    const plan = buildMatrixPlan(matrix, { tasks: suite.tasks, suite: suite.name });
+    const decision = evaluateLaunch({
+      plan,
+      options: { ...parsed, model: parsed.model ?? plan.model, provider: parsed.provider ?? plan.provider, thinking: parsed.thinking ?? plan.thinking },
+      env: context.env,
+    });
+    for (const line of decisionLines(decision)) context.writeError(line);
+    if (!decision.allowed) return EXIT_REFUSED;
+    const outDir = parsed.outDir === undefined ? mkdtempSync(join(tmpdir(), "pi-pilot-")) : resolve(parsed.outDir);
+    const summary = await runPilot(
+      {
+        plan,
+        maxAttempts: decision.maxAttempts ?? plan.cells.length,
+        ...(decision.budgetUsd === undefined ? {} : { budgetUsd: decision.budgetUsd }),
+        ...(decision.budgetTokens === undefined ? {} : { budgetTokens: decision.budgetTokens }),
+        ...(decision.inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs: decision.inactivityTimeoutMs }),
+        ...(parsed.keepRaw === true ? { keepRaw: true } : {}),
+        ...(parsed.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: parsed.baselinePackageRoot }),
+        ...(parsed.approveWorkspaces === undefined ? {} : { approveWorkspaces: parsed.approveWorkspaces }),
+        outDir,
+        env: context.env,
+      },
+      context.deps,
+    );
+    const passed = summary.cells.filter((cell) => cell.outcome === "verified-pass").length;
+    context.write(`pilot: ${summary.cells.length} cells, ${passed} verified, stopped: ${summary.stopped}, results: ${summary.aggregatePath}`);
+    context.write(`${formatReportSummary(summary.report)}; results: ${summary.reportPath}`);
+    return summary.exitCode;
   }
 
   // An arm filter narrows the plan; it never widens it. An unknown id is refused instead of being

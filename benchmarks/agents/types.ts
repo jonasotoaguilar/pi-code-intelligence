@@ -25,6 +25,8 @@ export type SuiteName =
 
 export type ArmId =
   | "A"
+  | "A-CM"
+  | "BV"
   | "B"
   | "C"
   | "D"
@@ -389,6 +391,72 @@ export interface AgentTask {
   };
 }
 
+/** One row of the single official-model table (S17); defined once, consumed by plan/runner. */
+export interface OfficialModel {
+  readonly key: string;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly providerModel: string;
+  readonly canonicalId: string;
+  readonly checkpoint: string;
+  readonly contextTokens: number;
+  readonly maxOutputTokens: number;
+  /** Declared effort vocabulary; empty means the model declares none (MiMo). */
+  readonly thinkingLevels: readonly string[];
+  readonly historicalControlThinking?: string;
+}
+
+/** Declared capabilities recorded per matrix cell (S17). */
+export interface ModelCapabilities {
+  readonly contextTokens: number;
+  readonly maxOutputTokens: number;
+  readonly thinkingLevels: readonly string[];
+}
+
+/** Per-cell provenance (S17/S18): what was requested, what the host reported, and the config hash. */
+export interface CellProvenance {
+  readonly baselineId?: string;
+  readonly baselineCommit?: string;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly canonicalId: string;
+  readonly checkpoint?: string;
+  readonly runDate: string;
+  readonly thinkingRequested: string;
+  /** Host-reported effective thinking, or `"unknown"` when the host reports none. */
+  readonly effectiveThinking: string;
+  readonly capabilities: ModelCapabilities;
+  readonly configHash: string;
+  readonly hostVersion: string;
+  readonly sessionId: string;
+}
+
+/** One expanded matrix cell: a conversation (stable session id) plus its provenance (S17–S20). */
+export interface MatrixCellConfig extends CellProvenance {
+  readonly taskId: string;
+  readonly armId: ArmId;
+  readonly repetition: number;
+  readonly modelKey: string;
+  readonly providerModel: string;
+  readonly thinkingLevels: readonly string[];
+}
+
+/**
+ * Quota/cost exactly as the host reported it (S19). Absent fields stay `undefined` (unknown),
+ * never zero; `provenance` says whether anything was reported at all.
+ */
+export interface QuotaReport {
+  readonly provenance: "reported" | "unknown";
+  readonly field: "opencode.list_cost" | "cost" | "unreported";
+  /** Quota-attributed figure: `opencode.list_cost` when reported, else reported cost total. */
+  readonly quotaUsd: number | undefined;
+  readonly listCostUsd: number | undefined;
+  readonly costUsd: number | undefined;
+  readonly allowance: number | string | Readonly<Record<string, unknown>> | undefined;
+  readonly opencodeTokens: number | Readonly<Record<string, unknown>> | undefined;
+  readonly totalTokens: number | undefined;
+}
+
 export interface PlannedCell {
   readonly taskId: string;
   readonly armId: ArmId;
@@ -418,6 +486,8 @@ export interface RunPlan {
   readonly arms: readonly ArmDefinition[];
   readonly tasks: readonly AgentTask[];
   readonly cells: readonly PlannedCell[];
+  /** Matrix expansion aligned positionally with `cells`; absent on ordinary single-model plans. */
+  readonly matrixCells?: readonly MatrixCellConfig[];
 }
 
 export interface TokenUsage {
@@ -735,6 +805,12 @@ export interface CellResult {
   readonly configHash?: string;
   /** Present when the cell's answer named documents or settings; absent means nothing was named. */
   readonly evidence?: AnswerEvidence;
+  /** Host-reported quota for this cell (S19); absent on records predating quota capture. */
+  readonly quota?: QuotaReport;
+  /** Resolved model/thinking/config provenance (S17/S18); absent on older records. */
+  readonly provenance?: CellProvenance;
+  /** Stable per-conversation session id (S20); absent when the cell ran ephemeral. */
+  readonly sessionId?: string;
 }
 
 export type PilotStop = "completed" | "budget" | "attempts";

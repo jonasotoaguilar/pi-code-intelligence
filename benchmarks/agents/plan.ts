@@ -1,5 +1,11 @@
+import { createHash } from "node:crypto";
+
 import {
   ARMS,
+  BASELINE_ARMS,
+  agentConfigHashForArm,
+  baselineArmById,
+  type BaselineId,
   AUTOTEST_ARMS,
   CONTEXT_ENGINE_ARMS,
   CONTEXT_GATE_MATRIX_ARMS,
@@ -31,7 +37,20 @@ import { TASKS } from "./corpus/tasks.ts";
 import { TOOLING_TASKS } from "./corpus/tooling/tasks.ts";
 import { WORKFLOW_TASKS } from "./corpus/workflow/tasks.ts";
 import { DEFAULT_RUN_SEED } from "./types.ts";
-import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "./types.ts";
+import type {
+  AgentTask,
+  ArmDefinition,
+  MatrixCellConfig,
+  ObservedRecord,
+  OfficialModel,
+  PlannedCell,
+  QuotaReport,
+  RunPlan,
+  SuiteName,
+} from "./types.ts";
+
+export type { MatrixCellConfig, OfficialModel, QuotaReport } from "./types.ts";
+export type { BaselineId } from "./arms.ts";
 
 /**
  * Plan construction and the live-run launch guard.
@@ -43,6 +62,343 @@ import type { AgentTask, ArmDefinition, PlannedCell, RunPlan, SuiteName } from "
  */
 
 export const APPROVAL_ENV = "PI_CI_PILOT_APPROVED";
+
+/* -------------------------------------------------------------------------- */
+/* Multi-model matrix (S17-S20): one model table, validated thinking, quota  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The single official-model table (S17), resolved 2026-12-26 against `pi --list-models`
+ * and the live OpenCode Go catalog (docs/research/MODEL_AND_QUOTA_RESOLUTION.md). Runner
+ * logic never hardcodes model ids; it reads this table. Pitfall pinned here:
+ * `opencode-go/hy4` is Hy4, NOT the HY4.1 Flash row below, so it is absent on purpose.
+ */
+export const OFFICIAL_MODELS: readonly OfficialModel[] = [
+  {
+    key: "deepseek", provider: "opencode-go", modelId: "deepseek-v4.1-flash",
+    providerModel: "opencode-go/deepseek-v4.1-flash", canonicalId: "deepseek/deepseek-v4.1-flash-1214",
+    checkpoint: "1214", contextTokens: 1_000_000, maxOutputTokens: 384_000,
+    thinkingLevels: ["low", "high", "max"], historicalControlThinking: "high",
+  },
+  {
+    key: "muse", provider: "opencode-go", modelId: "muse-ember-1.1",
+    providerModel: "opencode-go/muse-ember-1.1", canonicalId: "meta/muse-ember-1.1",
+    checkpoint: "muse-ember-1.1", contextTokens: 1_048_576, maxOutputTokens: 270_000,
+    thinkingLevels: ["minimal", "low", "medium", "high", "xhigh", "max"], historicalControlThinking: "high",
+  },
+  {
+    key: "hy4-flash", provider: "opencode-go", modelId: "hy4-flash",
+    providerModel: "opencode-go/hy4-flash", canonicalId: "tencent/hy4-flash",
+    checkpoint: "hy4-flash", contextTokens: 1_048_576, maxOutputTokens: 65_536,
+    thinkingLevels: ["none", "high"], historicalControlThinking: "high",
+  },
+  {
+    key: "mimo", provider: "opencode-go", modelId: "mimo-v2.6-flash",
+    providerModel: "opencode-go/mimo-v2.6-flash", canonicalId: "xiaomi/mimo-v2.6-flash",
+    checkpoint: "mimo-v2.6-flash", contextTokens: 1_048_576, maxOutputTokens: 131_072,
+    thinkingLevels: [],
+  },
+];
+
+export function officialModelByKey(key: string): OfficialModel | undefined {
+  return OFFICIAL_MODELS.find((m) => m.key === key);
+}
+
+/** The table row for an exact `provider/model` id, or `undefined` (never substituted). */
+export function modelByProviderModel(providerModel: string): OfficialModel | undefined {
+  return OFFICIAL_MODELS.find((m) => m.providerModel === providerModel);
+}
+
+/**
+ * Validate a requested thinking level against the model's declared vocabulary (S18).
+ * Returns the level to record (`"default"` when none is named for a model that declares
+ * levels no level was asked for, and always for MiMo). Unsupported levels throw naming the
+ * declared vocabulary instead of being silently mapped to a neighbour.
+ */
+export function validateThinkingLevel(modelKey: string, level: string | undefined): string {
+  const model = officialModelByKey(modelKey);
+  if (model === undefined) throw new Error(`unknown model key "${modelKey}"`);
+  if (model.thinkingLevels.length === 0) {
+    if (level !== undefined) {
+      throw new Error(`model ${model.providerModel} declares no declared thinking levels, so "${level}" is not a declared level (requested/effective stay default/unknown)`);
+    }
+    return "default";
+  }
+  if (level === undefined) return "default";
+  if (!model.thinkingLevels.includes(level)) {
+    throw new Error(`thinking "${level}" is not declared for ${model.providerModel}; declared levels: ${model.thinkingLevels.join(", ")}`);
+  }
+  return level;
+}
+
+export interface MatrixSpec {
+  readonly modelKey?: string;
+  /** Exact `provider/model`; resolved against the official table, refused when absent. */
+  readonly model?: string;
+  readonly thinking?: string;
+}
+
+interface MatrixDefinition {
+  readonly specs: readonly MatrixSpec[];
+  readonly baselines: readonly BaselineId[];
+}
+
+const ALL_BASELINES: readonly BaselineId[] = ["A", "A-CM", "S", "S0", "C", "B"];
+
+/** Named matrices (S18/S32): screening control, multi-model generalization, thinking sensitivity. */
+export const MATRIX_DEFINITIONS: Readonly<Record<string, MatrixDefinition>> = {
+  primary: { specs: [{ modelKey: "deepseek", thinking: "high" }], baselines: ALL_BASELINES },
+  "multi-model": {
+    specs: [
+      { modelKey: "deepseek", thinking: "high" },
+      { modelKey: "muse", thinking: "high" },
+      { modelKey: "hy4-flash", thinking: "high" },
+      { modelKey: "mimo" },
+    ],
+    baselines: ["A", "S"],
+  },
+  thinking: {
+    specs: [
+      { modelKey: "deepseek", thinking: "low" },
+      { modelKey: "deepseek", thinking: "high" },
+      { modelKey: "muse", thinking: "low" },
+      { modelKey: "muse", thinking: "high" },
+    ],
+    baselines: ["A", "S"],
+  },
+};
+
+export const MATRIX_NAMES = Object.keys(MATRIX_DEFINITIONS);
+
+export interface ExpandMatrixInput {
+  readonly name: string;
+  readonly tasks: readonly AgentTask[];
+  readonly specs?: readonly MatrixSpec[];
+  readonly baselines?: readonly BaselineId[];
+  readonly repetitions?: number;
+  readonly hostVersion?: string;
+  readonly runDate?: string;
+}
+
+export interface MatrixPlan {
+  readonly name: string;
+  readonly cells: readonly MatrixCellConfig[];
+}
+
+function resolveSpec(spec: MatrixSpec): OfficialModel {
+  if (spec.modelKey !== undefined) {
+    const model = officialModelByKey(spec.modelKey);
+    if (model === undefined) throw new Error(`unknown model key "${spec.modelKey}" in matrix spec`);
+    return model;
+  }
+  if (spec.model !== undefined) {
+    const model = modelByProviderModel(spec.model);
+    if (model === undefined) {
+      const pitfall = spec.model === "opencode-go/hy4" ? " (opencode-go/hy4 is Hy4, not hy4-flash: pin opencode-go/hy4-flash)" : "";
+      throw new Error(`unknown model "${spec.model}": not in the official model table${pitfall}; refusing to substitute another model`);
+    }
+    return model;
+  }
+  throw new Error("matrix spec needs modelKey or model");
+}
+
+/** One stable session id per conversation cell: never per request, never shared (S20). */
+export function sessionIdForCell(cell: { readonly modelKey: string; readonly thinking: string; readonly baselineId: string; readonly taskId: string; readonly repetition: number }): string {
+  const clean = (v: string) => v.replace(/[^A-Za-z0-9._-]/g, "-");
+  return `bench-${clean(cell.modelKey)}-${clean(cell.thinking)}-${clean(cell.baselineId)}-${clean(cell.taskId)}-rep${cell.repetition}`;
+}
+
+function matrixConfigHash(cell: Omit<MatrixCellConfig, "configHash">, arm: ArmDefinition, prompt: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify({
+      provider: cell.provider, modelId: cell.modelId, canonicalId: cell.canonicalId,
+      thinkingRequested: cell.thinkingRequested, armId: cell.armId, tools: arm.tools,
+      extensions: arm.extensions, armConfigHash: agentConfigHashForArm(arm),
+      baselineCommit: cell.baselineCommit ?? null, hostVersion: cell.hostVersion,
+      promptSurface: arm.promptsEnabled === true ? "prompts" : "default", prompt,
+    }), "utf8")
+    .digest("hex");
+}
+
+/** Expand a named matrix into concrete, provenance-carrying cells (S17/S18/S20). */
+export function expandMatrix(input: ExpandMatrixInput): MatrixPlan {
+  const definition = MATRIX_DEFINITIONS[input.name];
+  if (definition === undefined && input.specs === undefined) {
+    throw new Error(`unknown matrix "${input.name}"; known matrices: ${MATRIX_NAMES.join(", ")}`);
+  }
+  const specs = input.specs ?? definition?.specs ?? [];
+  const baselines = input.baselines ?? definition?.baselines ?? ALL_BASELINES;
+  const repetitions = input.repetitions ?? 1;
+  const refusal = repetitionsRefusal(repetitions);
+  if (refusal !== undefined) throw new Error(refusal);
+  const hostVersion = input.hostVersion ?? "unknown";
+  const runDate = input.runDate ?? new Date().toISOString().slice(0, 10);
+  const cells: MatrixCellConfig[] = [];
+  for (const spec of specs) {
+    const model = resolveSpec(spec);
+    const thinkingRequested = validateThinkingLevel(model.key, spec.thinking);
+    for (const task of input.tasks) {
+      for (let repetition = 0; repetition < repetitions; repetition += 1) {
+        for (const baselineId of baselines) {
+          const arm = baselineArmById(baselineId).arm;
+          const base: Omit<MatrixCellConfig, "configHash"> = {
+            taskId: task.id, armId: arm.id, baselineId, repetition,
+            modelKey: model.key, provider: model.provider, modelId: model.modelId,
+            providerModel: model.providerModel, canonicalId: model.canonicalId, checkpoint: model.checkpoint,
+            runDate, thinkingRequested, effectiveThinking: "unknown",
+            thinkingLevels: model.thinkingLevels,
+            capabilities: { contextTokens: model.contextTokens, maxOutputTokens: model.maxOutputTokens, thinkingLevels: model.thinkingLevels },
+            hostVersion,
+            sessionId: sessionIdForCell({ modelKey: model.key, thinking: thinkingRequested, baselineId, taskId: task.id, repetition }),
+            ...(arm.baselinePackage === undefined ? {} : { baselineCommit: arm.baselinePackage.commit }),
+          };
+          cells.push({ ...base, configHash: matrixConfigHash(base, arm, task.prompt) });
+        }
+      }
+    }
+  }
+  return { name: input.name, cells };
+}
+
+/** A RunPlan whose cells are the matrix cells (aligned `matrixCells`), for the live path. */
+export function buildMatrixPlan(matrix: MatrixPlan, input: { readonly tasks: readonly AgentTask[]; readonly suite?: SuiteName; readonly seed?: number }): RunPlan {
+  const first = matrix.cells[0];
+  const arms = [...new Map(matrix.cells.map((c) => [c.armId, baselineArmById(c.baselineId as BaselineId).arm])).values()];
+  // Re-derive arms in baseline-table order for the manifest; duplicates already removed.
+  const ordered = BASELINE_ARMS.filter((b) => arms.some((a) => a.id === b.arm.id)).map((b) => b.arm);
+  return {
+    model: first?.providerModel ?? "", provider: first?.provider, thinking: first?.thinkingRequested,
+    suite: input.suite ?? DEFAULT_SUITE, repetitions: 1, seed: input.seed ?? DEFAULT_RUN_SEED,
+    arms: ordered, tasks: input.tasks,
+    cells: matrix.cells.map((c, index) => ({ taskId: c.taskId, armId: c.armId, order: index, repetition: c.repetition })),
+    matrixCells: matrix.cells,
+  };
+}
+
+/** Dry-run text: the expanded matrix with each cell's provenance, spending nothing (S17). */
+export function formatMatrixPlan(matrix: MatrixPlan): string[] {
+  const lines = [
+    `matrix ${matrix.name}: ${matrix.cells.length} cells`,
+    `models: ${[...new Set(matrix.cells.map((c) => c.providerModel))].join(", ")}`,
+    `baselines: ${[...new Set(matrix.cells.map((c) => c.baselineId))].join(", ")}`,
+  ];
+  for (const [i, c] of matrix.cells.entries()) {
+    lines.push(
+      `  ${i + 1}. ${c.taskId} / baseline ${c.baselineId} (arm ${c.armId}) rep ${c.repetition} ` +
+      `provider=${c.provider} model=${c.providerModel} canonical=${c.canonicalId} checkpoint=${c.checkpoint ?? "unknown"} ` +
+      `date=${c.runDate} thinkingRequested=${c.thinkingRequested} thinkingEffective=${c.effectiveThinking} ` +
+      `context=${c.capabilities.contextTokens} maxOutput=${c.capabilities.maxOutputTokens} thinkingLevels=${c.thinkingLevels.join("|") || "none-declared"} ` +
+      `host=${c.hostVersion} session=${c.sessionId} configHash=${c.configHash}` +
+      (c.baselineCommit === undefined ? "" : ` baselineCommit=${c.baselineCommit}`),
+    );
+  }
+  return lines;
+}
+
+/* --- Quota capture (S19): reported fields only, unknown never becomes zero --- */
+
+function objAt(v: unknown): Record<string, unknown> | undefined {
+  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+function numAt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+/**
+ * Extract host-reported quota from assistant `message_end` usage records and the
+ * `get_session_stats` payload the runner already captures (`benchmarks/agents/rpc.ts`
+ * records; `metrics.ts` reads `usage.cost.total`/`totalFromProvider` and session
+ * `tokens`/`cost` from the same shapes). OpenCode fields (`usage.opencode.list_cost`,
+ * `opencode.allowance`, `opencode.tokens`) are read when present and marked reported;
+ * when absent the report is `unknown` with every figure undefined — never invented.
+ */
+export function extractQuota(input: { readonly records: readonly ObservedRecord[]; readonly sessionStats?: unknown }): QuotaReport {
+  let listCost: number | undefined;
+  let cost: number | undefined;
+  let totalTokens: number | undefined;
+  let allowance: QuotaReport["allowance"];
+  let opencodeTokens: QuotaReport["opencodeTokens"];
+  const readOpencode = (owner: Record<string, unknown> | undefined): void => {
+    const oc = owner === undefined ? undefined : objAt(owner["opencode"]);
+    if (oc === undefined) return;
+    const lc = numAt(oc["list_cost"]);
+    if (lc !== undefined) listCost = (listCost ?? 0) + lc;
+    const a = oc["allowance"];
+    if (typeof a === "number" || typeof a === "string") allowance = a;
+    else if (objAt(a) !== undefined) allowance = objAt(a) as Record<string, unknown>;
+    const t = oc["tokens"];
+    if (typeof t === "number") opencodeTokens = t;
+    else if (objAt(t) !== undefined) opencodeTokens = objAt(t) as Record<string, unknown>;
+  };
+  for (const { record } of input.records) {
+    if (record.type !== "message_end") continue;
+    const message = objAt(record["message"]);
+    const usage = message === undefined ? undefined : objAt(message["usage"]);
+    if (usage === undefined) continue;
+    readOpencode(usage);
+    const c = objAt(usage["cost"]);
+    const ct = c === undefined ? undefined : numAt(c["total"]);
+    if (ct !== undefined) cost = (cost ?? 0) + ct;
+    const tt = numAt(usage["totalTokens"]);
+    if (tt !== undefined) totalTokens = (totalTokens ?? 0) + tt;
+  }
+  const stats = objAt(input.sessionStats);
+  if (stats !== undefined) {
+    readOpencode(stats);
+    readOpencode(objAt(stats["data"]));
+    if (cost === undefined) cost = numAt(stats["cost"]);
+    const tokens = objAt(stats["tokens"]);
+    if (totalTokens === undefined && tokens !== undefined) totalTokens = numAt(tokens["total"]);
+  }
+  const quotaUsd = listCost ?? cost;
+  return {
+    provenance: quotaUsd === undefined ? "unknown" : "reported",
+    field: listCost !== undefined ? "opencode.list_cost" : cost !== undefined ? "cost" : "unreported",
+    quotaUsd, listCostUsd: listCost, costUsd: cost, allowance, opencodeTokens, totalTokens,
+  };
+}
+
+/** Host-reported effective thinking when a record carries it, else `"unknown"` (S18). */
+export function effectiveThinkingOf(records: readonly ObservedRecord[], sessionStats?: unknown): string {
+  const keys = ["thinkingLevel", "thinkingEffort", "effectiveThinking", "thinking"] as const;
+  for (const { record } of records) {
+    const message = objAt(record["message"]);
+    const sources = [message, objAt(record["message"])?.["usage"], record];
+    for (const src of sources) {
+      if (src === undefined) continue;
+      for (const k of keys) {
+        const v = (src as Record<string, unknown>)[k];
+        if (typeof v === "string" && v.length > 0) return v;
+      }
+    }
+  }
+  const stats = objAt(sessionStats);
+  if (stats !== undefined) {
+    for (const k of keys) { const v = stats[k]; if (typeof v === "string" && v.length > 0) return v; }
+  }
+  return "unknown";
+}
+
+/**
+ * Refusal when the host resolved a different provider/model than requested (S17: never
+ * silently substitute). The alias id and the canonical id are both accepted; a host that
+ * reports nothing yields `undefined` (unknown, handled by the recorded effective fields).
+ */
+export function modelSubstitutionRefusal(requested: OfficialModel, records: readonly ObservedRecord[]): string | undefined {
+  const accepted = new Set([requested.modelId, requested.canonicalId]);
+  for (const { record } of records) {
+    const message = objAt(record["message"]);
+    const provider = typeof message?.["provider"] === "string" ? message["provider"] : typeof record["provider"] === "string" ? record["provider"] : undefined;
+    const model = typeof message?.["model"] === "string" ? message["model"] : typeof record["model"] === "string" ? record["model"] : undefined;
+    if (provider !== undefined && provider !== requested.provider) {
+      return `model substitution refused: host resolved provider "${provider}" but "${requested.providerModel}" was requested; never silently substitute a model`;
+    }
+    if (model !== undefined && !accepted.has(model)) {
+      return `model substitution refused: host resolved model "${model}" but "${requested.providerModel}" (canonical ${requested.canonicalId}) was requested; never silently substitute a model`;
+    }
+  }
+  return undefined;
+}
 
 /** One suite as data: its tasks, its arms and the heading its dry run prints. */
 export interface PilotSuite {
@@ -146,9 +502,9 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Workflow pilot plan",
     tasks: WORKFLOW_TASKS,
     arms: [armById("A"), armById("S")],
-    // The search-adoption experiments (and the CIE strict arm SC) are selectable here without
+    // S20 baseline aliases A-CM/BV are selectable here without changing the default A/S plan.
     // changing the default A/S plan.
-    selectableArms: [PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS],
+    selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS],
   },
   tooling: {
     name: "tooling",
