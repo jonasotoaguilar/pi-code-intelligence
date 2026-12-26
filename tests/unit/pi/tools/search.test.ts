@@ -14,6 +14,8 @@ import {
   SearchInputSchema,
   SearchOperationsInputSchema,
   createSearchTool,
+  gitignoreMatches,
+  parseGitignore,
   registerSearchTool,
   structuralUnavailable,
   validateSearchGranularity,
@@ -2103,6 +2105,57 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.match(textOf(omitted), /^z\.ts$/m);
   });
 
+  test("option-backed walker respects root/nested .gitignore (negation, dir-only, anchored, unsupported named)", async () => {
+    // Pure matcher pins: last rule wins, dir-only never matches a file of that name,
+    // anchored patterns match only from their .gitignore's directory.
+    const root = parseGitignore("*.log\n!important.log\nbuild/\n/root-only.txt\n", "");
+    assert.deepEqual(root.unsupported, []);
+    assert.equal(gitignoreMatches(root.rules, "a/x.log", false), true);
+    assert.equal(gitignoreMatches(root.rules, "a/important.log", false), false);
+    assert.equal(gitignoreMatches(root.rules, "build", false), false, "dir-only does not match a file");
+    assert.equal(gitignoreMatches(root.rules, "build/out.txt", false), true, "dir pattern excludes beneath");
+    assert.equal(gitignoreMatches(root.rules, "root-only.txt", false), true);
+    assert.equal(gitignoreMatches(root.rules, "a/root-only.txt", false), false);
+    const nested = parseGitignore("nested-ignored.txt\n", "parity/sub");
+    assert.equal(gitignoreMatches(nested.rules, "parity/sub/nested-ignored.txt", false), true);
+    assert.equal(gitignoreMatches(nested.rules, "parity/nested-ignored.txt", false), false);
+    const unsupported = parseGitignore("a**b.txt\n", "");
+    assert.deepEqual(unsupported.unsupported, ["a**b.txt"]);
+    assert.equal(gitignoreMatches(unsupported.rules, "axxb.txt", false), false, "unsupported never excludes");
+
+    const tmpRoot = await mkdtemp(join(tmpdir(), "search-walker-ignore-"));
+    try {
+      const write = async (rel: string): Promise<void> => {
+        const target = join(tmpRoot, rel);
+        await mkdir(join(target, ".."), { recursive: true });
+        await writeFile(target, "x\n", "utf8");
+      };
+      await write(".gitignore");
+      await writeFile(join(tmpRoot, ".gitignore"), "*.log\n!keep.log\nbuild/\n", "utf8");
+      await write("sub/.gitignore");
+      await writeFile(join(tmpRoot, "sub/.gitignore"), "nested-ignored.txt\nweird**name.txt\n", "utf8");
+      for (const rel of ["a.log", "keep.log", "kept.txt", "build/out.txt", "sub/nested-ignored.txt", "sub/kept.txt", "sub/weirdxxname.txt", ".hidden.txt"]) await write(rel);
+      const tool = createSearchTool(deps()) as unknown as Registered;
+      const glob = await tool.execute("w-ign-1", { query: "**/*.txt", limit: 50 }, undefined, undefined, toolContext(tmpRoot));
+      const globLines = textOf(glob).split("\n");
+      assert.equal(glob["isError"], undefined, textOf(glob));
+      assert.ok(!globLines.includes("sub/nested-ignored.txt"), textOf(glob));
+      assert.ok(!globLines.includes("build/out.txt"), textOf(glob));
+      assert.ok(globLines.includes("sub/kept.txt") && globLines.includes("kept.txt"), textOf(glob));
+      assert.ok(globLines.includes(".hidden.txt"), "dotfiles stay included");
+      assert.match(textOf(glob), /unsupported \.gitignore pattern\(s\) not applied: weird\*\*name\.txt/, textOf(glob));
+      const logs = await tool.execute("w-ign-2", { query: "*.log", limit: 50 }, undefined, undefined, toolContext(tmpRoot));
+      const logLines = textOf(logs).split("\n");
+      assert.ok(!logLines.includes("a.log"), textOf(logs));
+      assert.ok(logLines.includes("keep.log"), "negation re-includes", );
+      const counted = await tool.execute("w-ign-3", { query: "**/*.txt", output_mode: "count" }, undefined, undefined, toolContext(tmpRoot));
+      assert.match(textOf(counted), /count: \d+/, textOf(counted));
+      assert.doesNotMatch(textOf(counted), /nested-ignored/);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   test("structuralUnavailable is role-based: a cie-named answered report is available, an unsupported one is not", () => {
     // Retrieval reports the structural role under the provider's own name (cie for the
     // native provider, codegraph by default), so availability keys on role+status, never name.
@@ -2499,6 +2552,103 @@ describe("searchOperations gate (T5 base)", () => {
     const queryFirst = createSearchTool(deps()) as unknown as Registered;
     const qf = await queryFirst.execute("qf-tests", { query: "which tests cover refreshSession?" }, undefined, undefined, toolContext(fixture.root));
     assert.match(textOf(qf), /mode=tests/, textOf(qf));
+  });
+
+  test("gate on: Unicode/spaces, dotfiles, empty directory and symlink safety match query-first routes", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    await fixture.write("t5uni/résumé café.txt", "t5needle unicode\n");
+    await fixture.write("t5uni/.hidden.txt", "t5needle hidden\n");
+    await fixture.write("t5uni/sub dir/nested café.txt", "t5needle nested\n");
+    await mkdir(join(fixture.root, "t5uni/empty dir"), { recursive: true });
+    await symlink(join(outsideDir, "secret.txt"), join(fixture.root, "t5uni/link-out.txt"));
+    await symlink(outsideDir, join(fixture.root, "t5uni/linkdir"));
+    const structural = fakeStructural();
+    const ops = createSearchTool(deps({ structural, textual: createRipgrepProvider() as never, searchOperations: true })) as unknown as Registered;
+    const queryFirst = createSearchTool(deps()) as unknown as Registered;
+    const textPaths = (text: string): string[] =>
+      text.split("\n").flatMap((line) => {
+        const m = /^(.+?):\d+: /.exec(line);
+        return m === null ? [] : [m[1]!];
+      }).sort();
+    const pathLines = (text: string): string[] =>
+      text.split("\n").filter((l) => l.trim() !== "" && !l.startsWith("[search:")).map((l) => l.trim()).sort();
+
+    // Text, pattern-only: forced literal route == query-first quoted literal (native host grep):
+    // Unicode/space paths and dotfiles are found; the symlink file is never followed.
+    const opsText = await ops.execute("t5uni-text", { queries: [{ type: "text", pattern: "t5needle" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(opsText["isError"], undefined, textOf(opsText));
+    const qfText = await queryFirst.execute("t5uni-text-qf", { query: '"t5needle"' }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(qfText["isError"], undefined, textOf(qfText));
+    assert.deepEqual(textPaths(textOf(opsText)), textPaths(textOf(qfText)), "ops text == query-first native literal");
+    assert.ok(textPaths(textOf(opsText)).includes("t5uni/résumé café.txt"), textOf(opsText));
+    assert.ok(textPaths(textOf(opsText)).includes("t5uni/sub dir/nested café.txt"), textOf(opsText));
+    assert.ok(textPaths(textOf(opsText)).includes("t5uni/.hidden.txt"), "native grep includes dotfiles");
+    assert.ok(!textOf(opsText).includes("link-out"), "symlink file not followed");
+    assert.ok(!textOf(opsText).includes("secret"), "outside secret never surfaced");
+
+    // Text with an option: ops == query-first option-backed literal (ripgrep provider route).
+    // The provider's defaults are its own, shared by both forms: hidden files are not searched.
+    const opsTextOpt = await ops.execute("t5uni-text-opt", { queries: [{ type: "text", pattern: "t5needle", limit: 50 }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(opsTextOpt["isError"], undefined, textOf(opsTextOpt));
+    const qfTextOpt = await createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    const qfOpt = await qfTextOpt.execute("t5uni-text-opt-qf", { query: '"t5needle"', limit: 50 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(qfOpt["isError"], undefined, textOf(qfOpt));
+    assert.deepEqual(textPaths(textOf(opsTextOpt)), textPaths(textOf(qfOpt)), "ops text+limit == query-first text+limit");
+    assert.ok(textPaths(textOf(opsTextOpt)).includes("t5uni/résumé café.txt"), textOf(opsTextOpt));
+    assert.ok(!textPaths(textOf(opsTextOpt)).includes("t5uni/.hidden.txt"), "ripgrep provider default excludes hidden (both forms)");
+
+    // Glob, pattern-only: ops == query-first native find for the same pattern.
+    const glob = await ops.execute("t5uni-glob", { queries: [{ type: "glob", pattern: "t5uni/**/*.txt" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(glob["isError"], undefined, textOf(glob));
+    const qfGlob = await queryFirst.execute("t5uni-glob-qf", { query: "t5uni/**/*.txt" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(qfGlob["isError"], undefined, textOf(qfGlob));
+    assert.deepEqual(pathLines(textOf(glob)), pathLines(textOf(qfGlob)), "ops glob == query-first native find");
+    assert.ok(pathLines(textOf(glob)).includes("t5uni/résumé café.txt"), textOf(glob));
+    assert.ok(pathLines(textOf(glob)).includes("t5uni/sub dir/nested café.txt"), textOf(glob));
+    // Native find lists a symlink's own name but never descends through the link.
+    assert.ok(pathLines(textOf(glob)).includes("t5uni/link-out.txt"), textOf(glob));
+    assert.ok(!pathLines(textOf(glob)).some((p) => p.includes("linkdir")), "symlinked dirs never descended");
+
+    // Glob with an option: ops == query-first bounded walker for the same pattern+option.
+    const globOpt = await ops.execute("t5uni-glob-opt", { queries: [{ type: "glob", pattern: "t5uni/**/*.txt", limit: 50 }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(globOpt["isError"], undefined, textOf(globOpt));
+    const qfGlobOpt = await queryFirst.execute("t5uni-glob-opt-qf", { query: "t5uni/**/*.txt", output_mode: "content", limit: 50 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(qfGlobOpt["isError"], undefined, textOf(qfGlobOpt));
+    assert.deepEqual(pathLines(textOf(globOpt)), pathLines(textOf(qfGlobOpt)), "ops glob+limit == query-first walker");
+    assert.ok(pathLines(textOf(globOpt)).includes("t5uni/.hidden.txt"), "walker includes dotfiles");
+
+    // Directory: immediate entries only, Unicode/space names intact, dotfiles in, symlinks out.
+    const dir = await ops.execute("t5uni-dir", { queries: [{ type: "directory", path: "t5uni" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(dir["isError"], undefined, textOf(dir));
+    const dirLines = pathLines(textOf(dir));
+    assert.ok(dirLines.includes("t5uni/résumé café.txt"), textOf(dir));
+    assert.ok(dirLines.includes("t5uni/.hidden.txt"), textOf(dir));
+    assert.ok(dirLines.includes("t5uni/sub dir/"), textOf(dir));
+    assert.ok(dirLines.includes("t5uni/empty dir/"), textOf(dir));
+    assert.ok(!dirLines.some((p) => p.includes("link")), "symlink entries never listed");
+    assert.ok(!dirLines.some((p) => p.includes("nested")), "immediate entries only");
+    const subDir = await ops.execute("t5uni-dir-sub", { queries: [{ type: "directory", path: "t5uni/sub dir" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.ok(pathLines(textOf(subDir)).includes("t5uni/sub dir/nested café.txt"), textOf(subDir));
+    const empty = await ops.execute("t5uni-dir-empty", { queries: [{ type: "directory", path: "t5uni/empty dir" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(empty["isError"], undefined, textOf(empty));
+    assert.match(textOf(empty), /No entries found/, textOf(empty));
+
+    // Scope/symlink denials reach no provider for every ops kind.
+    const textual = fakeTextual(() => evidenceResult([]));
+    const denied = createSearchTool(deps({ structural, textual, searchOperations: true })) as unknown as Registered;
+    for (const [id, params] of [
+      ["t5uni-deny-scope-text", { queries: [{ type: "text", pattern: "t5needle" }], scope: "../outside" }],
+      ["t5uni-deny-scope-glob", { queries: [{ type: "glob", pattern: "**/*.txt" }], scope: "../outside" }],
+      ["t5uni-deny-scope-dir", { queries: [{ type: "directory", path: "." }], scope: "../outside" }],
+      ["t5uni-deny-linkdir", { queries: [{ type: "directory", path: "t5uni/linkdir" }] }],
+      ["t5uni-deny-linkglob", { queries: [{ type: "glob", pattern: "t5uni/linkdir/**/*.txt" }] }],
+    ] as const) {
+      const out = await denied.execute(id, params, undefined, undefined, toolContext(fixture.root));
+      assert.equal(out["isError"], true, `${id}: ${textOf(out)}`);
+      assert.match(textOf(out), /denied|not readable/i, `${id}: ${textOf(out)}`);
+    }
+    assert.equal(textual.searches.length, 0, "denials reach no textual provider");
+    assert.equal(structural.searches.length + structural.relations.length, 0, "text/glob/directory ops never reach CIE");
   });
 
   test("gate on: auth and scope denial reach no provider (text and symbol)", async () => {

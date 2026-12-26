@@ -525,6 +525,70 @@ export function searchGlobMatches(pattern: string, value: string): boolean {
   return matchFrom(0, 0);
 }
 
+/**
+ * Narrow deterministic `.gitignore` support for the bounded path walker (no matcher
+ * dependency): comments/blank lines, `!` negation (last matching rule wins, deeper files
+ * after shallower ones), trailing-`/` directory-only patterns, leading-`/` or mid-pattern
+ * `/` anchoring, `*`/`?`/`[...]` segment globs and whole-segment `**`, all matched with the
+ * same segment matcher as the include/exclude filters. A pattern that uses escapes or a
+ * `**` inside a segment is reported unsupported: it never excludes a candidate, and the
+ * walker names it in its footer instead of silently claiming ignore parity.
+ */
+export interface GitignoreRule {
+  readonly base: string;
+  readonly pattern: string;
+  readonly negated: boolean;
+  readonly dirOnly: boolean;
+  readonly anchored: boolean;
+}
+
+export function parseGitignore(content: string, base: string): { rules: GitignoreRule[]; unsupported: string[] } {
+  const rules: GitignoreRule[] = [];
+  const unsupported: string[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    let line = rawLine.replace(/(?<!\\)[ \t]+$/, "").replace(/\\ /g, " ");
+    if (line === "" || line.startsWith("#")) continue;
+    let negated = false;
+    if (line.startsWith("\\#") || line.startsWith("\\!")) line = line.slice(1);
+    else if (line.startsWith("!")) { negated = true; line = line.slice(1); }
+    const dirOnly = line.endsWith("/");
+    if (dirOnly) line = line.slice(0, -1);
+    const anchored = line.includes("/");
+    if (line.startsWith("/")) line = line.slice(1);
+    const segments = line.split("/");
+    if (line === "" || line.includes("\\") || segments.some((s) => s.includes("**") && s !== "**")) {
+      unsupported.push(rawLine.trim());
+      continue;
+    }
+    rules.push({ base, pattern: line, negated, dirOnly, anchored });
+  }
+  return { rules, unsupported };
+}
+
+/** Last matching rule decides; a directory pattern also excludes everything beneath it. */
+export function gitignoreMatches(rules: readonly GitignoreRule[], workspaceRelativePath: string, isDirectory: boolean): boolean {
+  let ignored = false;
+  for (const rule of rules) {
+    const sub = rule.base === "" ? workspaceRelativePath : workspaceRelativePath.startsWith(`${rule.base}/`) ? workspaceRelativePath.slice(rule.base.length + 1) : undefined;
+    if (sub === undefined || sub === "") continue;
+    const segments = sub.split("/");
+    for (let i = 1; i <= segments.length; i += 1) {
+      const prefixIsDirectory = i < segments.length || isDirectory;
+      if (rule.dirOnly && !prefixIsDirectory) continue;
+      const prefix = segments.slice(0, i).join("/");
+      // Anchored single-segment patterns match the whole prefix, not any basename.
+      const matched = rule.anchored && !rule.pattern.includes("/")
+        ? granularitySegmentMatches(rule.pattern, prefix)
+        : searchGlobMatches(rule.pattern, rule.anchored ? prefix : segments[i - 1]!);
+      if (matched) {
+        ignored = !rule.negated;
+        break;
+      }
+    }
+  }
+  return ignored;
+}
+
 /** True when a workspace-relative candidate path survives the include/exclude filters. */
 export function pathMatchesGranularityFilters(
   workspaceRelativePath: string,
@@ -1609,6 +1673,31 @@ export function createSearchTool(
         details: { mode },
       });
       interface Candidate { readonly abs: string; readonly display: string }
+      const ignoreUnsupported: string[] = [];
+      const loadGitignore = async (absDir: string): Promise<GitignoreRule[]> => {
+        const content = await readFile(join(absDir, ".gitignore"), "utf8").catch(() => undefined);
+        if (content === undefined) return [];
+        const base = relative(workspace.root, absDir).split("\\").join("/");
+        const parsed = parseGitignore(content, base === "." ? "" : base);
+        ignoreUnsupported.push(...parsed.unsupported);
+        return parsed.rules;
+      };
+      // Rules from the workspace root down to the anchor, shallow first (deeper wins).
+      const anchorRules = async (end: string = anchor): Promise<GitignoreRule[]> => {
+        const rel = relative(workspace.root, end).split("\\").join("/");
+        if (rel.startsWith("../") || rel === "..") return loadGitignore(end);
+        const rules: GitignoreRule[] = [];
+        let dir = workspace.root;
+        rules.push(...await loadGitignore(dir));
+        if (rel !== "" && rel !== ".") {
+          for (const segment of rel.split("/")) {
+            dir = join(dir, segment);
+            rules.push(...await loadGitignore(dir));
+          }
+        }
+        return rules;
+      };
+      const wsRel = (abs: string): string => relative(workspace.root, abs).split("\\").join("/");
       const finish = (candidates: Candidate[], walkTruncated: boolean): SearchOutcome => {
         const seen = new Set<string>();
         const unique: Candidate[] = [];
@@ -1626,6 +1715,7 @@ export function createSearchTool(
         const footers: string[] = [];
         if (filtered.length > offset + windowed.length) footers.push(`[search: limit=${String(cap)} reached; ${String(filtered.length - offset - windowed.length)} more paths omitted]`);
         if (walkTruncated) footers.push("[search: path walk limit reached]");
+        if (ignoreUnsupported.length > 0) footers.push(`[search: unsupported .gitignore pattern(s) not applied: ${[...new Set(ignoreUnsupported)].join(", ")}]`);
         const footer = footers.length > 0 ? `\n${footers.join("\n")}` : "";
         if (windowed.length === 0) return emptyOutcome(footer);
         if (outputMode === "count") return { text: `${scopedHeader}\ncount: ${String(filtered.length)}${footer}`, details: { mode } };
@@ -1644,15 +1734,17 @@ export function createSearchTool(
         const entries = await readdir(target, { withFileTypes: true }).catch(() => undefined);
         if (entries === undefined) return finish([], false);
         entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-        const listed = entries.filter((e) => !e.isSymbolicLink() && e.name !== ".git" && e.name !== "node_modules");
+        const rules = await anchorRules(target);
+        const listed = entries.filter((e) => !e.isSymbolicLink() && e.name !== ".git" && e.name !== "node_modules"
+          && !gitignoreMatches(rules, wsRel(join(target, e.name)), e.isDirectory()));
         return finish(listed.map((e) => toCandidate(join(target, e.name))), false);
       }
       const matches: Candidate[] = [];
       let scanned = 0;
       let walkTruncated = false;
-      const pending: string[] = [anchor];
+      const pending: Array<{ abs: string; rules: GitignoreRule[] }> = [{ abs: anchor, rules: await anchorRules() }];
       while (pending.length > 0) {
-        const current = pending.shift()!;
+        const { abs: current, rules } = pending.shift()!;
         const entries = await readdir(current, { withFileTypes: true }).catch(() => undefined);
         if (entries === undefined) continue;
         entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -1662,12 +1754,15 @@ export function createSearchTool(
           if (entry.isSymbolicLink()) continue;
           const abs = join(current, entry.name);
           if (entry.isDirectory()) {
-            if (entry.name !== ".git" && entry.name !== "node_modules") pending.push(abs);
+            if (entry.name === ".git" || entry.name === "node_modules") continue;
+            if (gitignoreMatches(rules, wsRel(abs), true)) continue;
+            pending.push({ abs, rules: [...rules, ...await loadGitignore(abs)] });
             continue;
           }
           if (!entry.isFile()) continue;
+          if (gitignoreMatches(rules, wsRel(abs), false)) continue;
           const anchorRelative = relative(anchor, abs).split("\\").join("/");
-          if (searchGlobMatches(patternIn, anchorRelative)) matches.push({ abs, display: relative(workspace.root, abs).split("\\").join("/") });
+          if (searchGlobMatches(patternIn, anchorRelative)) matches.push({ abs, display: wsRel(abs) });
         }
       }
       return finish(matches, walkTruncated);

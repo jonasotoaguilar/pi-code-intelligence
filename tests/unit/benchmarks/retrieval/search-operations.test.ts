@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -82,6 +82,74 @@ test("text/glob/directory ops are CIE-cold: no structural call and no index crea
     assert.ok(dir.items.some((i) => i.file === "src/session/refresh.ts"), dir.text);
     assert.equal(dir.structuralCalls, 0);
     assert.equal(existsSync(join(fx.root, ".codegraph")), false, "no CIE index built");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("ops on Unicode/spaces, dotfiles and nested .gitignore (repo fixture): measured parity and gaps, CIE-cold", async () => {
+  const fx = await materializeFixture();
+  try {
+    const write = (rel: string, body: string): void => {
+      const abs = join(fx.root, rel);
+      mkdirSync(join(abs, ".."), { recursive: true });
+      writeFileSync(abs, body, "utf8");
+    };
+    write("parity/résumé café.txt", "t5needle unicode\n");
+    write("parity/.hidden.txt", "t5needle hidden\n");
+    write("parity/ignored.log", "t5needle ignored\n");
+    write("parity/.gitignore", "*.log\n");
+    write("parity/sub/nested-ignored.txt", "t5needle nested ignored\n");
+    write("parity/sub/.gitignore", "nested-ignored.txt\n");
+    write("parity/sub/kept.txt", "t5needle kept\n");
+    mkdirSync(join(fx.root, "parity/empty"), { recursive: true });
+    const files = (items: readonly { file: string }[]): string[] => items.map((i) => i.file).sort();
+
+    // Text pattern-only routes to the native host grep (as query-first quoted literal does):
+    // in this git fixture it finds dotfiles and Unicode/space paths and respects both the
+    // root and the nested .gitignore.
+    const text = await runExplicitOperationCold(fx.root, { type: "text", pattern: "t5needle" });
+    assert.equal(text.structuralCalls, 0);
+    assert.ok(files(text.items).includes("parity/résumé café.txt"), text.text);
+    assert.ok(files(text.items).includes("parity/.hidden.txt"), "native grep includes dotfiles");
+    assert.ok(files(text.items).includes("parity/sub/kept.txt"), text.text);
+    assert.ok(!files(text.items).includes("parity/ignored.log"), "root .gitignore respected");
+    assert.ok(!files(text.items).includes("parity/sub/nested-ignored.txt"), "nested .gitignore respected");
+
+    // Text with an option routes to the ripgrep provider (as query-first text options do):
+    // same ignore behavior, but the provider default also excludes dotfiles.
+    const textOpt = await runExplicitOperationCold(fx.root, { type: "text", pattern: "t5needle", limit: 50 });
+    assert.equal(textOpt.structuralCalls, 0);
+    assert.ok(files(textOpt.items).includes("parity/résumé café.txt"), textOpt.text);
+    assert.ok(!files(textOpt.items).includes("parity/.hidden.txt"), "provider excludes hidden (both forms)");
+    assert.ok(!files(textOpt.items).includes("parity/ignored.log"), textOpt.text);
+    assert.ok(!files(textOpt.items).includes("parity/sub/nested-ignored.txt"), textOpt.text);
+
+    // Glob pattern-only routes to native find (as query-first does): dotfiles in,
+    // root and nested ignores out.
+    const glob = await runExplicitOperationCold(fx.root, { type: "glob", pattern: "parity/**/*.txt" });
+    assert.equal(glob.structuralCalls, 0);
+    assert.ok(files(glob.items).includes("parity/résumé café.txt"), glob.text);
+    assert.ok(files(glob.items).includes("parity/.hidden.txt"), glob.text);
+    assert.ok(files(glob.items).includes("parity/sub/kept.txt"), glob.text);
+    assert.ok(!files(glob.items).includes("parity/sub/nested-ignored.txt"), "native find respects nested .gitignore");
+
+    // Glob WITH an option routes to the bounded walker: it now respects root and nested
+    // .gitignore like native find. Directory keeps native-ls parity (below).
+    const globOpt = await runExplicitOperationCold(fx.root, { type: "glob", pattern: "parity/**/*.txt", limit: 50 });
+    assert.equal(globOpt.structuralCalls, 0);
+    assert.ok(!files(globOpt.items).includes("parity/sub/nested-ignored.txt"), `walker must respect nested .gitignore: ${globOpt.text}`);
+    assert.ok(files(globOpt.items).includes("parity/sub/kept.txt"), globOpt.text);
+    const dir = await runExplicitOperationCold(fx.root, { type: "directory", path: "parity" });
+    assert.equal(dir.structuralCalls, 0);
+    assert.ok(files(dir.items).includes("parity/ignored.log"), "directory lists ignored entries (ls parity; gap vs find/grep)");
+    assert.ok(files(dir.items).includes("parity/.hidden.txt"), dir.text);
+    assert.ok(files(dir.items).includes("parity/sub/"), dir.text);
+    assert.ok(!files(dir.items).some((f) => f.includes("nested-ignored")), "directory is immediate-only");
+    const empty = await runExplicitOperationCold(fx.root, { type: "directory", path: "parity/empty" });
+    assert.equal(empty.structuralCalls, 0);
+    assert.match(empty.text, /No entries found/, empty.text);
+    assert.equal(existsSync(join(fx.root, ".codegraph")), false, "no CIE index built by any op above");
   } finally {
     fx.cleanup();
   }
