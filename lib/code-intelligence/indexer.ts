@@ -434,20 +434,84 @@ async function deriveGitCommonDir(rootAbsolute: string): Promise<string | undefi
   return undefined;
 }
 
+function canonicalList(values: readonly string[] | undefined): string {
+  if (values === undefined) return "";
+  return JSON.stringify([...new Set(values)].sort());
+}
+
+/**
+ * Authorization/snapshot-shaping factors that change indexed content
+ * (F06/S46): authorized read roots, policy version, inclusions/exclusions,
+ * hidden-directory handling and indexing limits. Session/conversation
+ * identity and `allowedTools` are deliberately excluded — they do not
+ * change what a snapshot contains. Returns null when the caller supplied
+ * none of these factors, preserving the legacy key derivation (and its
+ * persisted manifests) for factor-free registrations.
+ */
+function scopeFactorsDigest(input: {
+  readonly authorizedScope?: AuthorizedScope;
+  readonly include?: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly excludeDirs?: readonly string[];
+  readonly includeHidden?: boolean;
+  readonly maxFiles?: number;
+  readonly maxBytes?: number;
+  readonly maxFileBytes?: number;
+}): string | null {
+  const hasScope = input.authorizedScope !== undefined;
+  const hasOptions =
+    input.include !== undefined ||
+    input.exclude !== undefined ||
+    input.excludeDirs !== undefined ||
+    input.includeHidden !== undefined ||
+    input.maxFiles !== undefined ||
+    input.maxBytes !== undefined ||
+    input.maxFileBytes !== undefined;
+  if (!hasScope && !hasOptions) return null;
+  const source = JSON.stringify([
+    input.authorizedScope?.policyVersion ?? "",
+    canonicalList(input.authorizedScope?.readRoots),
+    canonicalList(input.include),
+    canonicalList(input.exclude),
+    canonicalList(input.excludeDirs),
+    input.includeHidden === undefined ? "" : String(input.includeHidden),
+    input.maxFiles === undefined ? "" : String(input.maxFiles),
+    input.maxBytes === undefined ? "" : String(input.maxBytes),
+    input.maxFileBytes === undefined ? "" : String(input.maxFileBytes),
+  ]);
+  return sha256Hex(new TextEncoder().encode(source));
+}
+
 export async function deriveCieWorkspaceKey(input: {
   readonly root: string;
   readonly workspaceKey?: string;
   readonly worktreeKey?: string;
   readonly workspace?: WorkspaceIdentity;
+  readonly authorizedScope?: AuthorizedScope;
+  readonly include?: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly excludeDirs?: readonly string[];
+  readonly includeHidden?: boolean;
+  readonly maxFiles?: number;
+  readonly maxBytes?: number;
+  readonly maxFileBytes?: number;
 }): Promise<string> {
   const explicit = input.workspaceKey ?? input.worktreeKey;
+  const scopeDigest = scopeFactorsDigest(input);
   if (explicit !== undefined) {
+    // F06: an explicit key names the worktree, not the authorization. When
+    // scope factors are present they must be folded in, or a second caller
+    // under a different authorization would reuse the first caller's state.
+    if (scopeDigest !== null) {
+      return `cie-${sha256Hex(new TextEncoder().encode(`${explicit}\0${scopeDigest}`))}`;
+    }
     if (isValidManifestKey(explicit)) return explicit;
     return `cie-${sha256Hex(new TextEncoder().encode(explicit))}`;
   }
   const realRoot = await realpathOrResolved(input.root);
   const gitCommonDir = input.workspace?.gitCommonDir ?? (await deriveGitCommonDir(realRoot));
-  const source = `${input.workspace?.id ?? ""}\0${gitCommonDir ?? ""}\0${realRoot}`;
+  const base = `${input.workspace?.id ?? ""}\0${gitCommonDir ?? ""}\0${realRoot}`;
+  const source = scopeDigest !== null ? `${base}\0${scopeDigest}` : base;
   return `cie-${sha256Hex(new TextEncoder().encode(source))}`;
 }
 
