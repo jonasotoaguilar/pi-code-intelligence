@@ -209,6 +209,13 @@ export function migrate(db: DatabaseSync, migrations: readonly Migration[] = MIG
     try {
       db.exec("BEGIN IMMEDIATE");
       began = true;
+      // Revalidate inside the write lock (F09c): a concurrent initializer
+      // may have applied this migration while we waited for the lock.
+      if (readSchemaVersion(db) >= migration.version) {
+        db.exec("COMMIT");
+        began = false;
+        continue;
+      }
       db.exec(migration.sql);
       db.exec(`PRAGMA user_version = ${migration.version}`);
       db.exec("COMMIT");
@@ -225,5 +232,5 @@ export function migrate(db: DatabaseSync, migrations: readonly Migration[] = MIG
     applied.push(migration.version);
   }
 
-  return { status: "migrated", from, to: applied[applied.length - 1] ?? from, applied };
+  return { status: "migrated", from, to: readSchemaVersion(db), applied };
 }

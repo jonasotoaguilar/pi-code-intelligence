@@ -79,6 +79,7 @@ import {
 import {
   extractSyntaxFactsFromSource,
   loadDefaultSyntaxBackend,
+  SYNTAX_MAX_SOURCE_BYTES,
   syntaxGrammarForPath,
   type SyntaxAstBackend,
   type SyntaxBackendLoader,
@@ -110,6 +111,32 @@ export const CIE_FACTS_PARSER = "cie-syntax";
 /** Default parser version; bump when backend/grammar/extraction semantics change. */
 export const CIE_FACTS_PARSER_VERSION = "v1";
 const FACTS_KIND = "syntax";
+
+/**
+ * Blob-facts kind for JS/TS syntax facts (F05): keyed by resolved grammar and
+ * the semantically relevant config (source cap) in addition to the parser +
+ * parser-version columns, mirroring `multilangFactsKind`. Files with no
+ * grammar use a deterministic `unsupported:<ext>` key so an extension change
+ * never reuses another grammar's facts. Identical bytes under different
+ * grammars therefore never share facts.
+ */
+function syntaxFactsKind(grammar: string | null, path: string, maxSourceBytes: number): string {
+  if (grammar !== null) return `${FACTS_KIND}:${grammar}:${maxSourceBytes}`;
+  const basename = path.slice(path.lastIndexOf("/") + 1);
+  const dot = basename.lastIndexOf(".");
+  const ext = dot > 0 ? basename.slice(dot).toLowerCase() : "";
+  return `${FACTS_KIND}:unsupported:${ext}`;
+}
+
+/**
+ * Persistable syntax facts (F05): content-determined outcomes only.
+ * Transient `grammar-unavailable` (backend/grammar not yet installed) is
+ * never persisted, so a later-installed grammar is used on the next refresh.
+ */
+function isPersistableSyntaxFacts(facts: SyntaxFileFacts): boolean {
+  if (facts.parseStatus === "unsupported-extension") return true;
+  return facts.parseStatus === "ok" || facts.parseStatus === "parser-failure" || facts.parseStatus === "too-large";
+}
 
 /** Parser identity for persisted multi-language syntax facts (slice 4). */
 export const CIE_MULTILANG_FACTS_PARSER = "cie-multilang-syntax";
@@ -1304,6 +1331,8 @@ export class CieIndexManager {
 
       const before = store.readManifest(state.handle.workspaceKey);
       const beforeByPath = new Map<string, string>();
+      // Base revision for optimistic-concurrency publish (F09d).
+      const baseRevision = before.status === "found" ? before.manifest.revision : 0;
       if (before.status === "found") {
         for (const e of before.manifest.entries) beforeByPath.set(e.path, e.contentHash);
       }
@@ -1320,19 +1349,23 @@ export class CieIndexManager {
         if (aborted()) return { status: "cancelled", snapshot: previousSnapshot };
         if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
 
-        const existing = store.getFact({ contentHash: entry.contentHash, parser, parserVersion, kind: FACTS_KIND });
+        // Resolve the grammar BEFORE any fact lookup (F05): facts are keyed
+        // by grammar, so identical bytes renamed across grammars never reuse
+        // another grammar's facts.
+        const grammar = syntaxGrammarForPath(entry.path);
+        const basename = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+        const maxSourceBytes = state.snapshotOptions.maxFileBytes ?? SYNTAX_MAX_SOURCE_BYTES;
+        const factsKind = syntaxFactsKind(grammar, entry.path, maxSourceBytes);
+        const existing = store.getFact({ contentHash: entry.contentHash, parser, parserVersion, kind: factsKind });
         if (existing.status === "found") {
           const restored = asSyntaxFacts(existing.fact.payload, entry.path);
-          if (restored !== null) {
+          if (restored !== null && restored.grammar === grammar && (restored.parseStatus === "unsupported-extension" || restored.source.byteLength === entry.byteLength) && isPersistableSyntaxFacts(restored)) {
             factsByPath.set(entry.path, restored);
             reused += 1;
             continue;
           }
           extraLimits.push(`cie-fact-unusable:${entry.path}`);
         }
-
-        const grammar = syntaxGrammarForPath(entry.path);
-        const basename = entry.path.slice(entry.path.lastIndexOf("/") + 1);
         let facts: SyntaxFileFacts;
         if (grammar === null || CONFIG_BASENAMES.has(basename)) {
           facts = emptyFacts(entry.path, "unsupported-extension", `unsupported-extension: no syntax grammar for path "${entry.path}"; handled by caller`);
@@ -1365,9 +1398,11 @@ export class CieIndexManager {
         if (grammar !== null && facts.parseStatus !== "ok") {
           extraUnresolved.push(`${entry.path}: ${facts.parseStatus}`);
         }
-        const put = store.putFact({ contentHash: entry.contentHash, parser, parserVersion, kind: FACTS_KIND, payload: facts });
-        if (put.status !== "stored") {
-          extraLimits.push(`cie-fact-not-cached:${entry.path}:${put.status === "invalid" ? put.reason : "unknown"}`);
+        if (isPersistableSyntaxFacts(facts)) {
+          const put = store.putFact({ contentHash: entry.contentHash, parser, parserVersion, kind: factsKind, payload: facts });
+          if (put.status !== "stored") {
+            extraLimits.push(`cie-fact-not-cached:${entry.path}:${put.status === "invalid" ? put.reason : "unknown"}`);
+          }
         }
       }
 
@@ -1375,7 +1410,28 @@ export class CieIndexManager {
       if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
 
       const entries = snapshot.entries.map((e) => ({ path: e.path, contentHash: e.contentHash, sizeBytes: e.byteLength }));
-      const replaced = store.replaceManifest(state.handle.workspaceKey, entries);
+      let replaced = store.replaceManifest(state.handle.workspaceKey, entries, { expectedRevision: baseRevision });
+      if (replaced.status === "conflict") {
+        // Another writer published while we scanned (F09d). If it published
+        // exactly our entries, adopt its revision; otherwise refuse rather
+        // than overwrite the newer manifest with this stale scan.
+        const current = store.readManifest(state.handle.workspaceKey);
+        const identical = current.status === "found"
+          && current.manifest.entries.length === entries.length
+          && entries.every((e) => {
+            const prev = current.manifest.entries.find((x) => x.path === e.path);
+            return prev !== undefined && prev.contentHash === e.contentHash && prev.sizeBytes === e.sizeBytes;
+          });
+        if (identical && current.status === "found") {
+          replaced = { status: "stored", revision: current.manifest.revision };
+        } else {
+          if (previousSnapshot !== null) {
+            state.freshness = "stale";
+            state.staleReasons = ["manifest-revision-conflict"];
+          }
+          return { status: "unavailable", reason: "manifest-conflict", detail: `manifest revision changed during refresh (base ${baseRevision}, current ${replaced.revision}); refusing stale publish`, snapshot: previousSnapshot };
+        }
+      }
       if (replaced.status !== "stored") {
         return { status: "unavailable", reason: "manifest-replace-failed", detail: replaced.reason, snapshot: previousSnapshot };
       }
