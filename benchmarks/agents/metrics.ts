@@ -11,6 +11,7 @@ import type {
   ObservedRecord,
   PreMutationMetrics,
   SearchAdoptionMetrics,
+  TokenSplit,
   TokenUsage,
   ToolResultSummary,
 } from "./types.ts";
@@ -462,9 +463,77 @@ function landedMutation(record: Record<string, unknown>, startArgs: unknown): bo
   return true;
 }
 
-function cacheHitRatioFor(input: number, cacheRead: number, cacheWrite: number): number | undefined {
+export function cacheHitRatioFor(input: number, cacheRead: number, cacheWrite: number): number | undefined {
   const promptTokens = input + cacheRead + cacheWrite;
   return promptTokens > 0 ? cacheRead / promptTokens : undefined;
+}
+
+/**
+ * The derived token split for one usage record: headline `input + output` (`input` is uncached
+ * input per the cache semantics above; `reasoning` is a subset of `output`, already included,
+ * and is never added again), with cache tokens separate and the hit ratio over prompt tokens.
+ * Unknown usage yields nulls, never zeros.
+ */
+export function tokenSplitOfUsage(usage: TokenUsage | undefined, reported = true): TokenSplit {
+  if (!reported || usage === undefined) {
+    return { inputOutputTokens: null, cacheRead: null, cacheWrite: null, cacheHitRatio: null };
+  }
+  const input = numberAt(usage.input) ?? 0;
+  const cacheRead = numberAt(usage.cacheRead) ?? 0;
+  const cacheWrite = numberAt(usage.cacheWrite) ?? 0;
+  return {
+    inputOutputTokens: input + (numberAt(usage.output) ?? 0),
+    cacheRead,
+    cacheWrite,
+    cacheHitRatio: cacheHitRatioFor(input, cacheRead, cacheWrite) ?? null,
+  };
+}
+
+/** Whether a cell's metrics carry provider-reported usage (`usageSource` is the marker; legacy records without it count only when token fields are present). */
+export function hasReportedUsage(metrics: CellMetrics): boolean {
+  const usage = metrics.usage as TokenUsage | undefined;
+  if (usage === undefined || metrics.usageSource === "unreported") {
+    return false;
+  }
+  return [usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.total].some(
+    (value) => numberAt(value) !== undefined,
+  );
+}
+
+/** The token split of one cell; nulls when its usage was not reported. */
+export function tokenSplitForCell(metrics: CellMetrics): TokenSplit {
+  return tokenSplitOfUsage(metrics.usage, hasReportedUsage(metrics));
+}
+
+/**
+ * Sum the split over reported cells only: an unreported cell contributes absent/unknown, not 0.
+ * All fields are null when no cell reported usage; the ratio is null when summed prompt tokens
+ * are zero, never 0 as a stand-in for unknown.
+ */
+export function aggregateTokenSplit(cells: readonly CellMetrics[]): TokenSplit {
+  let input = 0;
+  let output = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let reported = 0;
+  for (const metrics of cells) {
+    if (!hasReportedUsage(metrics)) continue;
+    reported += 1;
+    input += numberAt(metrics.usage.input) ?? 0;
+    output += numberAt(metrics.usage.output) ?? 0;
+    cacheRead += numberAt(metrics.usage.cacheRead) ?? 0;
+    cacheWrite += numberAt(metrics.usage.cacheWrite) ?? 0;
+  }
+  if (reported === 0) {
+    return { inputOutputTokens: null, cacheRead: null, cacheWrite: null, cacheHitRatio: null };
+  }
+  return {
+    // `reasoning` is inside `output` already; never add it again.
+    inputOutputTokens: input + output,
+    cacheRead,
+    cacheWrite,
+    cacheHitRatio: cacheHitRatioFor(input, cacheRead, cacheWrite) ?? null,
+  };
 }
 
 /**

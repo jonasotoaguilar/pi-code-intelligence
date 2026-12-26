@@ -540,6 +540,20 @@ export interface TokenUsage {
   readonly costUsd: number | undefined;
 }
 
+/**
+ * Derived token view (S7/S33/S34): reported spend is `input + output` — `input` is uncached
+ * input per the cache semantics in `metrics.ts` (`cacheHitRatio`), so cache tokens are reported
+ * separately beside it, never inside the headline. `reasoning` is a subset of `output` and is
+ * already included there; it is never added again. Every field is `null` when unknown (no
+ * reported usage, or no prompt tokens for the ratio) — never 0 as a stand-in for unknown.
+ */
+export interface TokenSplit {
+  readonly inputOutputTokens: number | null;
+  readonly cacheRead: number | null;
+  readonly cacheWrite: number | null;
+  readonly cacheHitRatio: number | null;
+}
+
 export type UsageSource = "message-usage" | "session-stats" | "unreported";
 export type CostSource = "provider-billed" | "catalog-estimate" | "session-total" | "unreported";
 
