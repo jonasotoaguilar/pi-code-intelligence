@@ -1741,6 +1741,8 @@ export function createSearchTool(
     workspaceRoot: string,
     ctx: unknown,
     toolCallId: string,
+    evidenceGeneration?: number,
+    deliveredGeneration?: number,
   ): void => {
     const delivered = deps.delivered;
     if (delivered === undefined) {
@@ -1786,6 +1788,7 @@ export function createSearchTool(
             sessionId,
             branchId,
             observedInTranscript: true,
+            ...(evidenceGeneration === undefined ? {} : { generation: evidenceGeneration }),
           });
         }
         delivered.record(workspaceRoot, item.relativePath, {
@@ -1794,6 +1797,11 @@ export function createSearchTool(
           ...(item.symbol === undefined ? {} : { symbol: item.symbol }),
           fingerprint,
           ...(evidenceId === undefined ? {} : { evidenceId }),
+          // F15 guard input only: pass it when stale (the registry drops the write);
+          // when still current omit it so the stored block keeps its shipped shape.
+          ...(deliveredGeneration === undefined || deliveredGeneration === delivered.generation()
+            ? {}
+            : { generation: deliveredGeneration }),
         });
       }
     }
@@ -1809,6 +1817,10 @@ export function createSearchTool(
     runOpts?: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean },
     shared?: SharedSearchContext,
   ): Promise<SearchOutcome> {
+    // F15: capture the generations this operation started in, before any await below;
+    // a clear meanwhile advances them and the recordDelivered writes drop (late result).
+    const evidenceGeneration = typeof deps.evidence?.generation === "function" ? deps.evidence.generation() : undefined;
+    const deliveredGeneration = typeof deps.delivered?.generation === "function" ? deps.delivered.generation() : undefined;
     // A multi-intent query appends its canonical intents to the route header; a single-intent
     // query keeps the shipped header byte-identical.
     const header =
@@ -2718,7 +2730,7 @@ export function createSearchTool(
           },
         };
       }
-      recordDelivered(shown, workspace.root, ctx, toolCallId);
+      recordDelivered(shown, workspace.root, ctx, toolCallId, evidenceGeneration, deliveredGeneration);
       // Price the COMPLETE visible response (route header and past-end notice included) and
       // recompute any token-budget overage from this shown page only.
       const priced = priceStructuralResponse(

@@ -630,12 +630,13 @@ async function refreshSnapshot(
   displayPath: string,
   cwd: string,
   finalBytes?: Uint8Array,
+  generation?: number,
 ): Promise<void> {
   if (snapshots === undefined) return;
   const absolutePath = resolveEditPath(displayPath, cwd);
   try {
     if (finalBytes !== undefined) {
-      snapshots.record(absolutePath, finalBytes);
+      snapshots.record(absolutePath, finalBytes, undefined, generation);
       return;
     }
     const current = await readBytesBounded(absolutePath, READ_SNAPSHOT_MAX_BYTES);
@@ -643,7 +644,7 @@ async function refreshSnapshot(
       snapshots.forget(absolutePath);
       return;
     }
-    snapshots.record(absolutePath, current);
+    snapshots.record(absolutePath, current, undefined, generation);
   } catch {
     try {
       snapshots.forget(absolutePath);
@@ -919,6 +920,9 @@ async function executeOwned(
   ctx: unknown,
 ): Promise<{ text: string; detailsList: readonly EditItemDetails[] }> {
   const absolutePath = resolveEditPath(path, cwd);
+  // F15: capture the snapshot generation this edit started in, before any await;
+  // a clear meanwhile advances it and the post-write snapshot record drops.
+  const snapshotGeneration = typeof snapshots?.generation === "function" ? snapshots.generation() : undefined;
   const readFile = io?.readFile ?? ((file: string) => fsReadFile(file));
   const writeFile =
     io?.writeFile ?? ((file: string, content: string, _encoding: "utf-8") => writeFileAtomically(file, content));
@@ -984,7 +988,7 @@ async function executeOwned(
     throwIfAborted();
     const finalContent = bom + finalText;
     await writeFile(absolutePath, finalContent, "utf-8");
-    await refreshSnapshot(snapshots, path, cwd, Buffer.from(finalContent, "utf-8"));
+    await refreshSnapshot(snapshots, path, cwd, Buffer.from(finalContent, "utf-8"), snapshotGeneration);
     return { text: finalContent, detailsList };
   });
 }
@@ -1142,6 +1146,9 @@ export function createEditReplacementTool(
   deps: EditReplacementDeps = {},
 ): ToolDefinition<typeof EditReplacementInputSchema, EditReplacementDetails> {
   const execute: EditExecute = async (toolCallId, params, signal, onUpdate, ctx) => {
+    // F15: capture the snapshot generation this edit started in, before any await;
+    // the delegated branch's post-host snapshot refresh drops if a clear intervenes.
+    const snapshotGeneration = typeof deps.snapshots?.generation === "function" ? deps.snapshots.generation() : undefined;
     const cwd = cwdOf(ctx) ?? process.cwd();
     const { path, items } = validateInput(params);
     const allText = items.every((item) => item.kind === "text");
@@ -1164,7 +1171,7 @@ export function createEditReplacementTool(
       )) as EditExecuteResult;
       if (result === undefined || result === null || typeof result !== "object") return result;
       if ((result as { isError?: unknown }).isError !== true) {
-        await refreshSnapshot(deps.snapshots, path, cwd);
+        await refreshSnapshot(deps.snapshots, path, cwd, undefined, snapshotGeneration);
       }
       const summary = await autoTestSummaryFor(
         deps,

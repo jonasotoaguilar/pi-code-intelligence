@@ -1487,7 +1487,7 @@ async function elidedDeliveredText(
  */
 async function recordReadEvidence(
   deps: ReadReplacementDeps,
-  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown; readonly toolCallId?: string },
+  call: { readonly path: string; readonly offset: number | undefined; readonly ctx: unknown; readonly toolCallId?: string; readonly generation?: number },
   text: string,
 ): Promise<void> {
   const evidence = deps.evidence;
@@ -1539,6 +1539,7 @@ async function recordReadEvidence(
       // This result is being delivered to the session now; the claim is the bounded
       // ADR-0010 one (provable in a transcript), never proof the model retained it.
       observedInTranscript: true,
+      ...(call.generation === undefined ? {} : { generation: call.generation }),
     });
   } catch {
     // Evidence recording is additive: a failure never changes the read result.
@@ -2000,6 +2001,10 @@ export function createReadReplacementTool(
     /** Annotation/elision/evidence stay active for every single-file operation (S13). */
     annotate: boolean,
   ): Promise<ReadOutcome> {
+    // F15: capture the generations this read started in, before any await below;
+    // a clear meanwhile advances them and the snapshot/evidence writes drop.
+    const snapshotGeneration = typeof deps.snapshots?.generation === "function" ? deps.snapshots.generation() : undefined;
+    const evidenceGeneration = typeof deps.evidence?.generation === "function" ? deps.evidence.generation() : undefined;
     const selector = selectorOf(params);
     if (selector.status === "rejected") {
       throw new Error(selector.message);
@@ -2114,7 +2119,7 @@ export function createReadReplacementTool(
         if (!failed) {
           if (capture.complete && !capture.overCap) {
             try {
-              deps.snapshots.record(params.path, capturedBytes(capture), cwd);
+              deps.snapshots.record(params.path, capturedBytes(capture), cwd, snapshotGeneration);
             } catch {
               // A snapshot failure never changes the read result.
             }
@@ -2174,7 +2179,7 @@ export function createReadReplacementTool(
         deps.evidence !== undefined &&
         (native as { isError?: unknown }).isError !== true
       ) {
-        await recordReadEvidence(deps, { path: params.path, offset: params.offset, ctx, toolCallId }, text);
+        await recordReadEvidence(deps, { path: params.path, offset: params.offset, ctx, toolCallId, generation: evidenceGeneration }, text);
       }
       const visibleText = elided ?? text;
       const composedText = outlineFooter === undefined ? visibleText : `${visibleText}\n\n${outlineFooter}`;
