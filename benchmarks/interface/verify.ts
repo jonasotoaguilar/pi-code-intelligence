@@ -36,6 +36,12 @@ export interface ToolResultView {
   readonly isError: boolean;
 }
 
+/** One tool call's result in a sequence, matched by `toolCallId` to the call that produced it. */
+export interface ToolResultRecord extends ToolResultView {
+  readonly toolCallId?: string;
+  readonly toolName?: string;
+}
+
 export type InterfaceCellOutcome =
   | "observed"
   | "turn-limit"
@@ -62,6 +68,8 @@ export interface InterfaceCellResult {
   readonly variantEvidence: string;
   readonly firstCall: FirstToolCall | undefined;
   readonly firstResult: ToolResultView | undefined;
+  /** Every tool call's result in the sequence, in arrival order; absent on pre-sequence records. */
+  readonly toolResults?: readonly ToolResultRecord[];
   /** The model's final answer, or "" when the cell settled without one. */
   readonly assistantText: string;
   readonly toolCalls: readonly string[];
@@ -110,6 +118,9 @@ export interface CellScore {
   readonly comprehension: ComprehensionScore;
   readonly totalCalls: number;
   readonly extraCalls: number;
+  /** Results captured for the whole call sequence (falls back to `firstResult` alone). */
+  readonly toolResultCount: number;
+  readonly toolResultErrors: number;
 }
 
 /** Reads a repository-relative fixture path; `undefined` when the fixture has no such file. */
@@ -363,6 +374,7 @@ export function scoreCell(
   const selection = scoreSelection(cell.firstCall, prompt);
   const args = scoreArguments(cell.firstCall, prompt, fixture);
   const comprehension = scoreComprehension(cell, prompt);
+  const sequence = cell.toolResults ?? (cell.firstResult === undefined ? [] : [cell.firstResult]);
   return {
     runId: cell.runId,
     promptId: cell.promptId,
@@ -373,6 +385,8 @@ export function scoreCell(
     comprehension,
     totalCalls: cell.toolCalls.length,
     extraCalls: Math.max(0, cell.toolCalls.length - 1),
+    toolResultCount: sequence.length,
+    toolResultErrors: sequence.filter((result) => result.isError).length,
   };
 }
 

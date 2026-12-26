@@ -52,6 +52,7 @@ import type {
   FirstToolCall,
   InterfaceCellOutcome,
   InterfaceCellResult,
+  ToolResultRecord,
   ToolResultView,
 } from "./verify.ts";
 
@@ -170,6 +171,34 @@ function contentText(content: unknown): string {
 }
 
 /**
+ * Every tool call's result in a recorded sequence, matched by `toolCallId` to its start record
+ * and kept in result-arrival order. Ends with no matching start are ignored. This is the sequence
+ * the model actually saw; `firstResult` remains as the first call's view for compatibility.
+ */
+export function toolResultsFromRecords(records: readonly ObservedRecord[]): readonly ToolResultRecord[] {
+  const toolNameById = new Map<string, string>();
+  for (const observed of records) {
+    if (observed.record.type !== "tool_execution_start") continue;
+    const id = stringAt(observed.record["toolCallId"]);
+    if (id !== undefined) toolNameById.set(id, stringAt(observed.record["toolName"]) ?? "unknown");
+  }
+  const results: ToolResultRecord[] = [];
+  for (const observed of records) {
+    if (observed.record.type !== "tool_execution_end") continue;
+    const id = stringAt(observed.record["toolCallId"]);
+    if (id === undefined || !toolNameById.has(id)) continue;
+    const result = objectAt(observed.record["result"]);
+    results.push({
+      toolCallId: id,
+      toolName: toolNameById.get(id),
+      text: contentText(result?.["content"]),
+      isError: observed.record["isError"] === true,
+    });
+  }
+  return results;
+}
+
+/**
  * The tool declarations the host sent the model, read from its leading system message.
  *
  * `--tools` is an allowlist over registered tools, so this is the only in-band record of what the
@@ -267,6 +296,7 @@ async function runCell(
   let variantEvidence = "not observed";
   let firstCall: FirstToolCall | undefined;
   let firstResult: ToolResultView | undefined;
+  let toolResults: readonly ToolResultRecord[] = [];
   let assistantText = "";
   const toolCalls: string[] = [];
   const errors: string[] = [];
@@ -407,6 +437,7 @@ async function runCell(
     }
 
     finishedAtMs = deps.now();
+    toolResults = toolResultsFromRecords(records);
     const metrics = withSessionStats(
       extractMetrics({
         records,
@@ -457,6 +488,7 @@ async function runCell(
     variantEvidence,
     firstCall,
     firstResult,
+    toolResults,
     assistantText,
     toolCalls,
     declaredTools,

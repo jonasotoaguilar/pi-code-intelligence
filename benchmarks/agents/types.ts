@@ -660,10 +660,14 @@ export interface VerifierResult {
   /** Set for tasks whose answer is a file set: how near the answer came, independent of pass/fail. */
   readonly score?: SetScore;
   /**
-   * Partial score in [0, 1]: fraction of target files byte-correct when the task names editable
-   * files, else fraction of probe subtests passed. Absent when the probe reported no test.
+   * Partial score in [0, 1]. Its quantity is named by `partialScoreSource` and the two must be
+   * read together: `gold-file-set` (recall of a set answer), `editable-files` (fraction of the
+   * task's editable files byte-correct), `tap-summary` (fraction of probe tests passed), or
+   * `subtests` (fraction of reported subtests passed). Absent when no partial score exists.
    */
   readonly partialScore?: number;
+  /** Which quantity `partialScore` is; see the union documented on `partialScore`. */
+  readonly partialScoreSource?: "gold-file-set" | "editable-files" | "tap-summary" | "subtests";
 }
 
 export type CellOutcome =

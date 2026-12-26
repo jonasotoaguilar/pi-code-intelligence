@@ -94,6 +94,14 @@ export interface SetMetrics {
   readonly extra: readonly string[];
 }
 
+/**
+ * Empty-expected recall convention for THIS harness: 1 (vacuous set equality — nothing expected,
+ * nothing missed). Deliberately NOT the retrieval harness convention
+ * (`benchmarks/retrieval/metrics.ts` `EMPTY_GOLD_RECALL` = 0, where a no-gold query is scored by
+ * abstention instead): never compare a raw recall across the two harnesses on an empty set.
+ */
+export const EMPTY_EXPECTED_RECALL = 1;
+
 /** Exact-set comparison of expected (gold) vs actual values. */
 export function setMetrics(expected: readonly string[], actual: readonly string[]): SetMetrics {
   const exp = new Set(expected);
@@ -105,7 +113,7 @@ export function setMetrics(expected: readonly string[], actual: readonly string[
     expectedCount: exp.size,
     actualCount: act.size,
     hits,
-    recall: exp.size === 0 ? 1 : hits / exp.size,
+    recall: exp.size === 0 ? EMPTY_EXPECTED_RECALL : hits / exp.size,
     precision: act.size === 0 ? 1 : hits / act.size,
     jaccard: exp.size + act.size - hits === 0 ? 1 : hits / (exp.size + act.size - hits),
     missed,

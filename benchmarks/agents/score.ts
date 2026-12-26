@@ -97,12 +97,26 @@ function tapSummary(output: string): { readonly tests: number; readonly pass: nu
   return tests === undefined || pass === undefined || tests <= 0 ? undefined : { tests, pass };
 }
 
+/** Which quantity a partial score actually is; the two must never share one field name silently. */
+export type PartialScoreSource = "editable-files" | "tap-summary" | "subtests";
+
+export interface TaggedPartialScore {
+  readonly score: number;
+  readonly source: PartialScoreSource;
+}
+
 /**
- * Partial score in [0, 1] for a probe run. For a task that names the files it may edit and whose
- * probe has a per-file byte test, this is the fraction of those files whose test passed. Otherwise
- * it is the fraction of probe subtests passed, or undefined when the probe reported no test at all.
+ * Partial score in [0, 1] for a probe run, with its source named. For a task that names the files
+ * it may edit and whose probe has a per-file byte test for every one of them, this is the fraction
+ * of those files whose test passed (`editable-files`). When any editable file has no probe test the
+ * editable fraction does not exist and the score falls back to the TAP `# pass/# tests` fraction
+ * (`tap-summary`), or to the fraction of subtests passed when no summary was reported
+ * (`subtests`); undefined when the probe reported no test at all.
  */
-export function probePartialScore(output: string, editable: readonly string[] = []): number | undefined {
+export function probePartialScoreWithSource(
+  output: string,
+  editable: readonly string[] = [],
+): TaggedPartialScore | undefined {
   const tests = probeTests(output);
   const files = [...new Set(editable)];
   if (files.length > 0) {
@@ -119,16 +133,24 @@ export function probePartialScore(output: string, editable: readonly string[] = 
       }
     }
     if (allMatched) {
-      return matched / files.length;
+      return { score: matched / files.length, source: "editable-files" };
     }
   }
   const summary = tapSummary(output);
   if (summary !== undefined) {
-    return Math.max(0, Math.min(1, summary.pass / summary.tests));
+    return { score: Math.max(0, Math.min(1, summary.pass / summary.tests)), source: "tap-summary" };
   }
   if (tests.length > 0) {
     const passed = tests.filter((result) => result.passed).length;
-    return passed / tests.length;
+    return { score: passed / tests.length, source: "subtests" };
   }
   return undefined;
+}
+
+/**
+ * Untagged partial score, kept for existing callers/tests. New reporting should use
+ * {@link probePartialScoreWithSource} so the quantity behind the number stays explicit.
+ */
+export function probePartialScore(output: string, editable: readonly string[] = []): number | undefined {
+  return probePartialScoreWithSource(output, editable)?.score;
 }

@@ -46,11 +46,33 @@ export function matchedFiles(item: RetrievedItem, gold: readonly GoldRange[]): s
   return gold.filter((range) => sameFile(item, range)).map((range) => range.file);
 }
 
+/**
+ * Empty-gold recall convention for THIS harness: 0. A no-gold query has no denominator; its
+ * outcome is scored separately by {@link abstentionOutcome}, and recall 0 reads as "nothing
+ * relevant was retrieved". Deliberately NOT the CIE harness convention
+ * (`benchmarks/cie/compare.ts` `setMetrics`, empty expected => recall 1, vacuous set equality):
+ * never compare a raw recall across the two harnesses when the gold/expected set is empty.
+ */
+export const EMPTY_GOLD_RECALL = 0;
+
+/**
+ * The one deterministic, agent-achievable arm-A output: the first (identifier) extraction.
+ * Selecting between extractions by gold recall@10 (the former `pickBestA`) is an oracle no real
+ * agent has; both fixed extractions are still reported separately (`A/identifier`, `A/literal`).
+ */
+export function deterministicArmA<T>(variants: readonly T[]): T {
+  const first = variants[0];
+  if (first === undefined) {
+    throw new Error("arm A produced no output");
+  }
+  return first;
+}
+
 /** `relevant gold items in top k / total gold` at file level. */
 export function recallFiles(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
   const total = new Set(gold.map((range) => range.file)).size;
   if (total === 0) {
-    return 0;
+    return EMPTY_GOLD_RECALL;
   }
   const found = new Set<string>();
   for (const item of items.slice(0, k)) {
@@ -64,7 +86,7 @@ export function recallFiles(items: readonly RetrievedItem[], gold: readonly Gold
 /** `relevant gold items in top k / total gold` at range level. */
 export function recallRanges(items: readonly RetrievedItem[], gold: readonly GoldRange[], k: number): number {
   if (gold.length === 0) {
-    return 0;
+    return EMPTY_GOLD_RECALL;
   }
   let found = 0;
   for (const range of gold) {

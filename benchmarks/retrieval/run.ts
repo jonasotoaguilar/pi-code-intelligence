@@ -8,6 +8,7 @@ import { QUERIES, HELDOUT_QUERIES, fixtureDigest, goldDigest, heldoutDigest } fr
 import { abstained, armAExtractions, createArmC, runArmA, runArmB, type Extraction } from "./arms.ts";
 import {
   average,
+  deterministicArmA,
   meanScores,
   distractorHits,
   percentile,
@@ -39,7 +40,8 @@ interface QueryRecord {
   readonly query: GoldQuery;
   readonly cold: readonly ArmOutput[];
   readonly warm: readonly ArmOutput[];
-  readonly bestA: ArmOutput;
+  /** Arm A scored with the deterministic identifier extraction (no gold oracle). */
+  readonly deterministicA: ArmOutput;
   readonly scores: Readonly<Record<string, QueryScore>>;
   readonly latencies: Readonly<Record<string, readonly number[]>>;
   readonly deterministic: Readonly<Record<string, boolean>>;
@@ -136,39 +138,9 @@ function extractionAt(query: string, index: number): Extraction {
   return extractions[index] ?? { name: index === 0 ? "identifier" : "literal", terms: [] };
 }
 
-/**
- * The textual baseline is reported as best-of-two extractions so it is not a strawman: for a
- * gold query the better extraction by range recall@10 is used, and for a no-gold query the one
- * that returns fewer lines (an abstention is its best possible answer).
- */
-function pickBestA(variants: readonly ArmOutput[], query: GoldQuery): ArmOutput {
-  const first = variants[0];
-  if (first === undefined) {
-    throw new Error("arm A produced no output");
-  }
-  let best = first;
-  if (query.gold.length === 0) {
-    for (const variant of variants) {
-      if (variant.items.length < best.items.length) {
-        best = variant;
-      }
-    }
-    return best;
-  }
-  let bestScore = scoreQuery(best.items, query.gold, BUDGET_TOKENS).ranges.recallAt10;
-  for (const variant of variants) {
-    const score = scoreQuery(variant.items, query.gold, BUDGET_TOKENS).ranges.recallAt10;
-    if (score > bestScore) {
-      best = variant;
-      bestScore = score;
-    }
-  }
-  return best;
-}
-
 function outputFor(record: QueryRecord, arm: string): ArmOutput | undefined {
   if (arm === "A") {
-    return record.bestA;
+    return record.deterministicA;
   }
   return record.warm.find((output) => output.arm === arm);
 }
@@ -343,7 +315,7 @@ async function main(): Promise<void> {
         query,
         cold,
         warm: [],
-        bestA: first,
+        deterministicA: first,
         scores: {},
         latencies: {},
         deterministic: {},
@@ -383,7 +355,7 @@ async function main(): Promise<void> {
           latencies["C"]?.push(c.latencyMs);
           repScores["A/identifier"]?.push(scoreQuery(identifier.items, query.gold, BUDGET_TOKENS));
           repScores["A/literal"]?.push(scoreQuery(literal.items, query.gold, BUDGET_TOKENS));
-          repScores["A"]?.push(scoreQuery(pickBestA([identifier, literal], query).items, query.gold, BUDGET_TOKENS));
+          repScores["A"]?.push(scoreQuery(deterministicArmA([identifier, literal]).items, query.gold, BUDGET_TOKENS));
           repScores["B"]?.push(scoreQuery(b.items, query.gold, BUDGET_TOKENS));
           repScores["C"]?.push(scoreQuery(c.items, query.gold, BUDGET_TOKENS));
           if (repetition === 0) {
@@ -410,7 +382,7 @@ async function main(): Promise<void> {
           throw new Error("warm stratum produced no arm output");
         }
         deterministic["A"] = Boolean(deterministic["A/identifier"]) && Boolean(deterministic["A/literal"]);
-        const bestA = pickBestA([firstIdentifier, firstLiteral], query);
+        const deterministicA = deterministicArmA([firstIdentifier, firstLiteral]);
         const spreads: Record<string, readonly [number, number]> = {};
         const scores: Record<string, QueryScore> = {};
         for (const [arm, runs] of Object.entries(repScores)) {
@@ -421,7 +393,7 @@ async function main(): Promise<void> {
         records[index] = {
           ...record,
           warm: [firstIdentifier, firstLiteral, firstB, firstC],
-          bestA,
+          deterministicA,
           latencies,
           deterministic,
           textualVariance,
@@ -667,7 +639,7 @@ async function main(): Promise<void> {
     armTable(extractionSummaries),
     "## Per-query appendix",
     "",
-    "Cells are `file recall@10 / range recall@10`; relation cells are `precision (correct/returned)`; `A` is the oracle-selected best of the two textual extractions.",
+    "Cells are `file recall@10 / range recall@10`; relation cells are `precision (correct/returned)`; `A` is the deterministic identifier extraction (no gold oracle); `A/literal` is reported separately in the summary above.",
     "",
     "| Query | Group | Gold ranges | A | B | C | rel P A | rel P B | rel P C | abstain A | abstain B | abstain C |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
