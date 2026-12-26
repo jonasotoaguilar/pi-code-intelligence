@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -183,7 +184,12 @@ test("ops on Unicode/spaces, dotfiles and nested .gitignore (repo fixture): meas
   }
 });
 
-test("offline six-query comparison vs query-first A (existing retrieval fixture, no model calls)", async () => {
+const codegraphAvailable = spawnSync("codegraph", ["--version"], { stdio: "ignore" }).status === 0;
+
+test(
+  "offline six-query comparison vs query-first A (existing retrieval fixture, no model calls)",
+  { skip: codegraphAvailable ? false : "external codegraph CLI unavailable (same dependency as Stage A retrieval arm A)" },
+  async () => {
   const fx = await materializeFixture();
   try {
     const results = await evaluateSearchOperationsSix(fx.root);
@@ -228,4 +234,5 @@ test("offline six-query comparison vs query-first A (existing retrieval fixture,
   } finally {
     fx.cleanup();
   }
-});
+  },
+);
