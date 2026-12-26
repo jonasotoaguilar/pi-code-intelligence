@@ -94,3 +94,19 @@ Feature: reevaluate, fix, simplify and optimize the Pi Code Intelligence core so
 
 - L2: User addendum "Auditoría interna de pi-code-intelligence": findings F01-F15 plus module-by-module audit directions, storage/indexing technology evaluation, integration test matrix, benchmark metrics and per-finding record requirements. "No sustituir ni reiniciar el plan anterior." Incorporated as S40-S59 and T11-T22.
 - L1: User request (verbatim, abridged header retained): "Pi Code Intelligence — Core Context Engine Optimization & Benchmark Redesign" with objectives in section 1 (effective Context Engine for coding agents: reliability, fewer turns, lower tokens/quota, lower resolution time, less redundant exploration, better error recovery, use of CIE structural capabilities, low local CPU/RAM/storage; must work with economical and mid-tier models, not depend on frontier models; "No asumir que las decisiones, interfaces o propuestas anteriores son correctas. Tratarlas como hipótesis que deben validarse, modificarse o descartarse según la evidencia."), scope section 2, research section 3 (23 upstream repos cloned into ~/dev/upstream/), reference docs/studies section 4, phases 1-11 as converted into S1-S39 above.
+
+- L3 (evidence, commits holding each task):
+  - T1 9da5ef1 taxonomy/model-resolution docs; T2 upstream sync /tmp/upstream-sync.log; T3 UPSTREAM_HARNESS_AND_TOOLS.md + UPSTREAM_RETRIEVAL_AND_BENCHMARKS.md (local research, gitignored)
+  - T4 36e807d instrumentation slice 1 (479 lines); 1eba035 test follow-up
+  - T5 53fea98 metrics v2 (span lines, wall decomposition, context growth, repeated results); 479fe45 scoring defects
+  - T6 9bf9c86 docs/BENCHMARK_DESIGN_V3.md
+  - T7 5d024ed model matrix, quota accounting, baseline arms
+  - T11 F03 0cf5751
+  - T12 F05/F09/F10 eb346f4; 463b71e typecheck fix
+  - T13 F12/F13 fb295bc
+  - T14 F04/F07 6829b81
+  - T15 F06 191e212
+  - T16 F01/F08 da20aa7
+  - T17 F11 99b2452; F02/F15 068290a, fbabf08, cc15518
+  - T18 F14 4559260
+  - Slice boundaries: commits 36e807d (479 lines), eb346f4 (515 lines), fb295bc (350 lines), 068290a (335 lines), 5d024ed (892 lines) exceeded the ~400-line guidance; each is a single work unit (one defect family) and is recorded here so delivery shape can be chosen at publish time. No push, PR or merge has been done.
