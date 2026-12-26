@@ -267,10 +267,29 @@ export function validateSearchGranularity(input: Readonly<Record<string, unknown
  * `output_mode`/`include`/`exclude` select text on a structural-looking query and keep the path
  * route on a path query they can already honour. `context` alone never reroutes a structural
  * auto-mode (symbol/callers/impact/flow/related/tests/question): it expands the structural
- * excerpts instead. On a text or path-like query, `context` keeps its shipped text selection.
+ * excerpts instead. On a text or path-like query, positive `context` keeps its shipped text selection.
+ *
+ * Neutral values never select a route (T1): a field supplied at its shipped default —
+ * `regex:false`, `ignoreCase:false`, `context:0`, `output_mode:"content"` — is exactly what
+ * omitting it means, so it cannot reroute a structural or path-like query to text. This filter
+ * owns route selection only: `presentGranularityFields` keeps its shipped meaning for text/path
+ * execution, so an explicit neutral value on an already-effective text route still reaches the
+ * provider as that value (literal, case-sensitive), and an active sibling option still selects.
  */
 export function resolveEffectiveSearchMode(autoMode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): ConcreteSearchMode {
-  const present = presentGranularityFields(input);
+  const present = presentGranularityFields(input).filter((field) => {
+    switch (field) {
+      case "regex":
+      case "ignoreCase":
+        return input[field] !== false;
+      case "context":
+        return input[field] !== 0;
+      case "output_mode":
+        return input[field] !== "content";
+      default:
+        return true;
+    }
+  });
   const structural = autoMode !== "text" && autoMode !== "path";
   if (present.some((f) => f === "regex" || f === "ignoreCase")) return "text";
   if (present.some((f) => f === "output_mode" || f === "include" || f === "exclude")) {

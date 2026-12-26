@@ -1607,6 +1607,118 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.match(textOf(invalidGlob), /include/);
   });
 
+  test("T1: neutral regex/ignoreCase/context/output_mode values keep the structural route and its intents", async () => {
+    const makeTool = () => {
+      const structural = fakeStructural({
+        search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+        relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+      });
+      const textual = fakeTextual(() => evidenceResult([]));
+      return { structural, textual, tool: createSearchTool(deps({ structural, textual })) as unknown as Registered };
+    };
+    const withoutTokens = (value: ExploreResult): unknown => ({
+      ...value,
+      coverage: { ...value.coverage, estimatedTokens: 0, deadlineMs: 0 },
+    });
+    const query = "who calls refreshSession and which tests cover it?";
+    const base = makeTool();
+    const omitted = await base.tool.execute("t1-neutral-base", { query }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((omitted["details"] as Details).mode, "tests");
+    assert.deepEqual((omitted["details"] as Details).intents, ["tests", "callers"]);
+    assert.match(textOf(omitted), /^\[search: mode=tests intents=tests\+callers\]/m);
+    assert.ok(base.structural.searches.length > 0 || base.structural.opens.length > 0, "omitted multi-intent reaches the structural provider");
+    const neutralCases: Array<[string, Record<string, unknown>]> = [
+      ["regex:false", { regex: false }],
+      ["ignoreCase:false", { ignoreCase: false }],
+      ["context:0", { context: 0 }],
+      ["output_mode:content", { output_mode: "content" }],
+      ["all together", { regex: false, ignoreCase: false, context: 0, output_mode: "content" }],
+    ];
+    for (const [name, extra] of neutralCases) {
+      const run = makeTool();
+      const out = await run.tool.execute(`t1-neutral-${name}`, { query, ...extra }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(out["isError"], undefined, `${name}: ${textOf(out)}`);
+      assert.equal(textOf(out), textOf(omitted), `${name}: text identical to omitted`);
+      assert.deepEqual(out["details"], omitted["details"], `${name}: details identical to omitted`);
+      assert.deepEqual(withoutTokens(out["structuredContent"] as ExploreResult), withoutTokens(omitted["structuredContent"] as ExploreResult), `${name}: structured content identical to omitted (token/deadline estimates excluded)`);
+      assert.equal(run.textual.searches.length, base.textual.searches.length, `${name}: textual provider calls identical to omitted (hybrid retrieval may consult it either way)`);
+      assert.ok(run.structural.searches.length > 0 || run.structural.opens.length > 0, `${name}: structural provider reached`);
+    }
+    // The bare-identifier structural route behaves the same way, together and alone.
+    const symbolBase = makeTool();
+    const symbolOmitted = await symbolBase.tool.execute("t1-symbol-base", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((symbolOmitted["details"] as Details).mode, "symbol");
+    for (const [name, extra] of neutralCases) {
+      const run = makeTool();
+      const out = await run.tool.execute(`t1-symbol-${name}`, { query: "refreshSession", ...extra }, undefined, undefined, toolContext(fixture.root));
+      assert.equal(textOf(out), textOf(symbolOmitted), `${name}: symbol text identical to omitted`);
+      assert.deepEqual(out["details"], symbolOmitted["details"], `${name}: symbol details identical to omitted`);
+      assert.equal(run.textual.searches.length, symbolBase.textual.searches.length, `${name}: symbol textual provider calls identical to omitted`);
+    }
+  });
+
+  test("T1: neutral context:0 does not switch an auto-path query to text", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool(deps({ structural, textual })) as unknown as Registered;
+    const out = await tool.execute("t1-path-ctx0", { query: "src/**/*.ts", context: 0 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.equal((out["details"] as Details).mode, "path", textOf(out));
+    assert.match(textOf(out), /^\[search: mode=path\]/m);
+    assert.match(textOf(out), /src\/session\.ts/);
+    assert.match(textOf(out), /src\/middleware\.ts/);
+    assert.equal(textual.searches.length, 0, "path route with neutral context never reaches the textual provider");
+    assert.equal(structural.searches.length, 0);
+  });
+
+  test("T1 PRESERVE: active overrides and already-effective text literal behavior are unchanged", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    const makeTool = () => {
+      const structural = fakeStructural({
+        search: (query) => evidenceResult(query.term === "refreshSession" ? [refreshDefinition()] : []),
+        relationships: (query) => evidenceResult(query.symbol === "refreshSession" ? [refreshCaller()] : []),
+      });
+      const textual = fakeTextual(() => evidenceResult([]));
+      return { structural, textual, tool: createSearchTool(deps({ structural, textual })) as unknown as Registered };
+    };
+    // Active values still select text on a structural-looking query.
+    for (const [extra, pattern] of [
+      [{ regex: true }, /^\[search: mode=text/],
+      [{ ignoreCase: true }, /^\[search: mode=text/],
+      [{ output_mode: "count" }, /^\[search: mode=text/],
+      [{ output_mode: "files_with_matches" }, /^\[search: mode=text/],
+    ] as const) {
+      const run = makeTool();
+      const out = await run.tool.execute("t1-active", { query: "refreshSession", ...extra }, undefined, undefined, toolContext(fixture.root));
+      assert.equal((out["details"] as Details).mode, "text", `${JSON.stringify(extra)}: ${textOf(out)}`);
+      assert.match(textOf(out), pattern);
+    }
+    const ripTool = createSearchTool(deps({ textual: createRipgrepProvider() as never })) as unknown as Registered;
+    // Active output modes keep the path route on a path query.
+    const pathCount = await ripTool.execute("t1-preserve-path-count", { query: "src/**/*.ts", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((pathCount["details"] as Details).mode, "path", textOf(pathCount));
+    assert.match(textOf(pathCount), /count: [1-9]\d*$/m);
+    // Positive context still expands structural excerpts.
+    const ctxRun = makeTool();
+    const ctx = await ctxRun.tool.execute("t1-preserve-ctx", { query: "who calls refreshSession?", context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((ctx["details"] as Details).mode, "callers", textOf(ctx));
+    assert.match(textOf(ctx), /Caller: src\/middleware\.ts:3-5/);
+    // On an already-effective text route, explicit regex:false stays literal (provider mode literal).
+    const litRun = makeTool();
+    const lit = await litRun.tool.execute("t1-preserve-literal", { query: '"application/json"', scope: "gran-ctx.txt", regex: false }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((lit["details"] as Details).mode, "text", textOf(lit));
+    assert.equal(litRun.textual.searches[0]?.mode, "literal", "explicit regex:false on the text route is passed to the provider as literal, not dropped");
+    assert.equal(litRun.textual.searches[0]?.pattern, "application/json");
+    const litCtx = await ripTool.execute("t1-preserve-literal-real", { query: '"application/json"', scope: "gran-ctx.txt", regex: false }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((litCtx["details"] as Details).mode, "text", textOf(litCtx));
+    assert.match(textOf(litCtx), /no match within scope\/coverage/, "case-sensitive literal default: gran-ctx.txt only carries the uppercase form");
+    // A neutral value beside an active selector does not neutralize the active selector.
+    const mixed = await ripTool.execute("t1-preserve-mixed", { query: '"needle"', scope: "gran-ctx.txt", regex: false, ignoreCase: true, context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(mixed["isError"], undefined, textOf(mixed));
+    assert.equal((mixed["details"] as Details).mode, "text");
+    assert.match(textOf(mixed), /gran-ctx\.txt:4: needle two/);
+  });
+
   test("path route supports files/count/limit/include/exclude with bounded walker", async () => {
     const tool = createSearchTool(deps()) as unknown as Registered;
     const count = await tool.execute("g15", { query: "src/**/*.ts", output_mode: "count" }, undefined, undefined, toolContext(fixture.root));
