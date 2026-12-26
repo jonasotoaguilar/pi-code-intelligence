@@ -141,3 +141,14 @@ Notes:
 - `SOP`/`GCR` workflow failures were host/provider stream inactivity timeouts (raw logs end mid-toolcall delta, no tool error) plus one GCR turn-limit whose probe passed; they are recorded as incomplete and not promoted.
 - Relative to `S`, `SH` used fewer tokens/cost on both suites (workflow 866k vs 1,051k tokens, tooling 209k vs 231k) with no grep/find/ls calls, but still did not beat the fixed native baseline on tokens/cost; no default/behavior promotion from this matrix.
 - T6c `structuredToolOutputs` and T8 hybrid/containment/evidence-ID efficacy are validated offline by unit/pinned-host probes, not paid arms in this matrix; their net token effect and formatter/marker variants remain follow-up experiments. All T9 offline evidence checks and complete local gates passed before the matrix (typecheck, boundaries, unit 4602/4602, integration 311/311, smoke:pack); harness fix `793bef0` has focused suite verification + CI to recheck.
+
+### Task-level trace diagnosis of the roadmap matrix
+
+The aggregate regression of `S` vs the previous #124 `S` run is dominated by one trajectory outlier in `workflow-hono-middleware-split`:
+
+- Task totals (2 reps): `autotest-tdd-fix-normal` 95,383→106,866 (+12%), `autotest-tdd-refactor-normal` 90,018→75,242 (−16%), `repo-express-impl-timeout` 458,307→300,582 (−34%), **`workflow-hono-middleware-split` 128,827→568,697 (+341%)**. Excluding Hono, new `S` used 482,690 tokens vs 643,708 (−25%).
+- Hono `S` rep0 used 86,371 tokens / 7 turns / 7 bash calls; rep1 used **482,326 tokens / 14 turns / 21 bash calls**. Raw events end with normal assistant tool calls and no tool errors; rep1 repeatedly ran Bash exploration (`find`, `grep`, `cat`, `sed`, `README` reading) and never called `search` or `read` until writing `answer.json`.
+- The system prompt in those cells contained all declared tools and the search rules/guidelines; thinking blocks occurred on every turn with no truncation anomaly. This is a tool-selection trajectory loop (Bash habit), not a missing prompt field or schema error.
+- `SH` cells did not call `grep`/`find`/`ls`; Hono `SH` still called `search` zero times and Bash 8/6 times. The host's pro-Bash reminder after hiding those three tools counteracts consolidation; no adoption win measured.
+- Tooling `S` rose 197,315→230,513 (+16.8%) but no prior raw per-task breakdown exists to localize it. SOP/GCR workflow misses were provider stream `inactivity-timeout`s (raw log ends mid-toolcall delta), not tool refusals.
+- Comparison snapshot: the previous best workflow arm was `COG` (498,170 tokens, 44 turns, 124.1 s) and tooling best was `CO` (170,234) / `S` (197,315); `COG`/`CO` were not part of the new matrix. The new matrix therefore does not show a new best path: matched paired runs including the old best arms, 3+ repetitions, and a dedicated `structuredToolOutputs` arm are required before any default promotion.
