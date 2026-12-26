@@ -132,7 +132,6 @@ test("F09a readManifest returns revision and rows from one consistent snapshot",
     const m = store.readManifest("wt-1");
     assert.equal(m.status, "found");
     if (m.status !== "found") break;
-    const isB = m.manifest.entries[0]?.path === "src/b.ts";
     // Writer: odd revision => b.ts, even => a.ts (starting rev1 replaced below may shift parity offset;
     // consistency invariant: the pair (revision parity, entry) must be one the writer wrote atomically,
     // i.e. entry hash must match parity mapping established by first observation's writer step.
