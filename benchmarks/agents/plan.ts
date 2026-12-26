@@ -564,6 +564,21 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
   },
 };
 
+/** Task ids in `ids` that no task in `tasks` carries, in request order. */
+export function unknownTaskIds(tasks: readonly AgentTask[], ids: readonly string[]): string[] {
+  return ids.filter((id) => !tasks.some((task) => task.id === id));
+}
+
+/**
+ * The tasks named by `ids`, in suite order (never request order, so counterbalancing is
+ * independent of how the caller spelled the list). Callers refuse unknown ids first via
+ * {@link unknownTaskIds}; an unknown id here simply matches nothing.
+ */
+export function selectTasksById(tasks: readonly AgentTask[], ids: readonly string[]): AgentTask[] {
+  const wanted = new Set(ids);
+  return tasks.filter((task) => wanted.has(task.id));
+}
+
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
 export const SUITE_NAMES = [

@@ -53,7 +53,9 @@ import {
   evaluateLaunch,
   formatPlan,
   repetitionsRefusal,
+  selectTasksById,
   suiteByName,
+  unknownTaskIds,
   type LaunchDecision,
   type LaunchOptions,
 } from "./plan.ts";
@@ -1141,6 +1143,8 @@ interface ParsedArguments extends LaunchOptions {
   readonly repetitions?: number;
   /** Arm ids to plan, in the order given. Absent plans every arm the suite registers. */
   readonly arms?: readonly string[];
+  /** Task ids to plan, comma-separated. Absent plans every task the suite registers. */
+  readonly tasks?: readonly string[];
   /** Persist raw RPC records JSONL next to each cell; default off. */
   readonly keepRaw?: boolean;
   /** Named multi-model matrix to expand (S17-S20); dry-run prints it without spending quota. */
@@ -1150,8 +1154,8 @@ interface ParsedArguments extends LaunchOptions {
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] [--matrix <primary|multi-model|thinking>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>] [--baseline-package-root <checkout at 4f48aec>] [--approve-workspaces]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>] [--baseline-package-root <path>] [--approve-workspaces]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] [--tasks <id,id>] [--matrix <primary|multi-model|thinking>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>] [--baseline-package-root <checkout at 4f48aec>] [--approve-workspaces]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--tasks <id,id>] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>] [--baseline-package-root <path>] [--approve-workspaces]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>; arm S0 needs --baseline-package-root, HEAD is never substituted)",
 ].join("\n");
 
@@ -1167,6 +1171,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let repetitions: number | undefined;
   let inactivityTimeoutMs: number | undefined;
   let arms: string[] | undefined;
+  let tasks: string[] | undefined;
   let dryRun = false;
   let keepRaw = false;
   let firstBatch = false;
@@ -1220,6 +1225,21 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
         } else {
           outDir = value;
         }
+        index += 1;
+        break;
+      }
+      case "--tasks": {
+        if (value === undefined) {
+          return "--tasks needs a value";
+        }
+        const ids = value
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0);
+        if (ids.length === 0) {
+          return "--tasks needs at least one task id";
+        }
+        tasks = ids;
         index += 1;
         break;
       }
@@ -1287,6 +1307,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs }),
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
+    ...(tasks === undefined ? {} : { tasks }),
     ...(keepRaw ? { keepRaw: true } : {}),
     ...(firstBatch ? { firstBatch: true } : {}),
     ...(baselinePackageRoot === undefined ? {} : { baselinePackageRoot }),
@@ -1317,6 +1338,22 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     return EXIT_REFUSED;
   }
 
+  // A --tasks filter narrows the suite's tasks before any plan is built, exactly like --arms
+  // narrows arms: the cell count, the estimated attempts and the attempt cap all follow the
+  // filtered plan. An unknown id is refused loudly (never skipped), so a typo cannot silently
+  // measure a different task set than the one asked for.
+  const unknownTasks = unknownTaskIds(suite.tasks, parsed.tasks ?? []);
+  if (unknownTasks.length > 0) {
+    context.writeError(
+      `unknown task${unknownTasks.length === 1 ? "" : "s"} ${unknownTasks.join(", ")} for suite "${suite.name}"; ` +
+        `known: ${suite.tasks.map((task) => task.id).join(", ")}`,
+    );
+    context.writeError(USAGE);
+    return EXIT_REFUSED;
+  }
+  const plannedTasks =
+    parsed.tasks === undefined ? suite.tasks : selectTasksById(suite.tasks, parsed.tasks);
+
   // Matrix mode (S17-S20): expand the named matrix into provenance-carrying cells. A dry run
   // prints the expansion and launches nothing; a live run executes the aligned matrix plan.
   if (parsed.matrix !== undefined) {
@@ -1324,7 +1361,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     try {
       matrix = expandMatrix({
         name: parsed.matrix,
-        tasks: suite.tasks,
+        tasks: plannedTasks,
         hostVersion: context.deps.hostVersion(),
         runDate: new Date().toISOString().slice(0, 10),
         ...(parsed.repetitions === undefined ? {} : { repetitions: parsed.repetitions }),
@@ -1338,7 +1375,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     for (const line of formatMatrixPlan(matrix)) context.write(line);
     context.write("dry run: no process was started");
     if (parsed.dryRun) return 0;
-    const plan = buildMatrixPlan(matrix, { tasks: suite.tasks, suite: suite.name });
+    const plan = buildMatrixPlan(matrix, { tasks: plannedTasks, suite: suite.name });
     const decision = evaluateLaunch({
       plan,
       options: { ...parsed, model: parsed.model ?? plan.model, provider: parsed.provider ?? plan.provider, thinking: parsed.thinking ?? plan.thinking },
@@ -1412,7 +1449,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   }
 
   const plan = buildPlan({
-    tasks: suite.tasks,
+    tasks: plannedTasks,
     arms: plannedArms,
     suite: suite.name,
     model: parsed.model ?? "",
