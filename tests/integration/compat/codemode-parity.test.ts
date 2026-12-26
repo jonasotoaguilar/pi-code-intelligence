@@ -282,4 +282,42 @@ describe("in replacement mode a codemode script reaches the same replacements", 
     assert.ok(sectionOf(result, "TYPEOF").startsWith("function"), "tools.bash is the callable script tool");
     assert.ok(sectionOf(result, "BYTESOK").startsWith("true"), `tools.bash did not return the host bytes from workdir cap: ${result}`);
   });
+
+  // T3 baseline (Code Mode scope only): what a script can actually see of each declaration.
+  // `api(name)` returns the inline TypeScript declaration string — for `search` its Promise
+  // type renders the declared output schema as TS, not as a JSON schema object — and
+  // `ALL_TOOLS` entries carry only name+description in this loadout. Assertions pin that
+  // content shape only; no sizes, hashes or token counts (volatile, and not a wire claim).
+  test("codemode discovery exposes search/read/edit declarations as script-visible text", async (t) => {
+    const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;
+    if (pinned === undefined) {
+      t.skip("the pinned Pi bundle cannot run: codemode discovery case skipped");
+      return;
+    }
+    const script = `
+const s = await api("search");
+text("APISEARCH>>>" + typeof s + ">>>" + String(s).includes("tools.search(args:") + ">>>" + String(s).includes('outcome: "found"'));
+const r = await api("read");
+text("APIREAD>>>" + typeof r + ">>>" + String(r).includes("tools.read(args:"));
+const e2 = await api("edit");
+text("APIEDIT>>>" + typeof e2 + ">>>" + String(e2).includes("tools.edit(args:"));
+const entry = ALL_TOOLS.find((tool) => tool && tool.name === "search");
+text("ALLSEARCH>>>" + (entry ? Object.keys(entry).sort().join(",") : "missing"));
+`;
+    const run = await runCase({
+      label: "codemode-discovery",
+      config: REPLACEMENTS_WITH_BASH,
+      plan: { steps: [{ calls: [{ tool: "codemode", args: { code: script }, callId: "script" }] }], finalText: "codemode discovery complete" },
+      tools: "read,grep,edit,bash,search,codemode",
+      binary: pinned,
+    });
+    assertStarted(run);
+    const result = text(resultOf(run, "probe-script"));
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+    assert.ok(sectionOf(result, "APISEARCH").startsWith("string>>>true>>>true"), `search discovery declaration shape: ${sectionOf(result, "APISEARCH")}`);
+    assert.ok(sectionOf(result, "APIREAD").startsWith("string>>>true"), `read discovery declaration shape: ${sectionOf(result, "APIREAD")}`);
+    assert.ok(sectionOf(result, "APIEDIT").startsWith("string>>>true"), `edit discovery declaration shape: ${sectionOf(result, "APIEDIT")}`);
+    assert.equal(sectionOf(result, "ALLSEARCH").trim(), "description,name", "ALL_TOOLS entries carry only name and description to scripts");
+  });
 });

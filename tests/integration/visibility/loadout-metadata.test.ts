@@ -14,6 +14,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 
+import Type from "typebox";
+
 import { META_DESCRIPTION_ENV, META_HIDE_ENV, META_TOOL_NAME } from "./loadout-neighbor.ts";
 import {
   findHost,
@@ -116,6 +118,59 @@ describe("(4) prepareLoadout as a metadata seam", () => {
     const result = records.find((record) => record.event === "tool_result" && record.toolCallId === "call-alpha");
     assert.equal(result?.toolName, "read");
     assert.match(result?.text ?? "", /ALPHA_MARKER/);
+  });
+
+  // T3 baseline extension: the recorder measures serialized sizes/digests of what the
+  // request actually carried, without copying raw schemas/prompts into the record.
+  // `parametersBytes`/`parametersHash` come from the captured declaration object itself;
+  // `outputSchema*` stay absent (never 0) when the captured declaration does not carry the
+  // field — on a real captured request the host's declaration projection has no outputSchema,
+  // so absence here is the measured fact, and presence would be recorded the same way.
+  // `systemPromptBytes` is the full leading prompt's UTF-8 length (the recorded text stays
+  // truncated as before); `payloadBytes` is the size of the mock-capture payload object the
+  // recorder saw — a faux-provider capture, never a real provider's wire bytes.
+  test("serialized tool metadata: recorder captures parameter bytes/hash, prompt and payload sizes, absent outputSchema", async (t) => {
+    if (host === undefined) {
+      t.skip(SKIP_HOST);
+      return;
+    }
+    const session = await open({
+      plan: { responses: [READ_ALPHA, { text: "done" }] },
+      neighbors: [LOADOUT_NEIGHBOR_EXTENSION],
+      tools: `read,${META_TOOL_NAME}`,
+    });
+    try {
+      await session.prompt("serialized metadata");
+    } finally {
+      await session.close();
+    }
+    const records = session.observations();
+    const request = requestAt(records, 1);
+    const read = declared(request, "read");
+    assert.ok(read, "read is declared");
+    assert.equal(typeof read.parametersBytes, "number", "captured read parameters are measured");
+    assert.ok((read.parametersBytes ?? 0) > 0);
+    assert.match(read.parametersHash ?? "", /^[0-9a-f]{64}$/, "parameters digest is the recorder's sha256 hex");
+    assert.equal(read.outputSchemaBytes, undefined, "outputSchema absent on the captured declaration is absent, not zero");
+    assert.equal(read.outputSchemaHash, undefined);
+    const meta = declared(request, META_TOOL_NAME);
+    assert.ok(meta, "the neighbor tool is declared");
+    assert.equal(
+      meta.parametersBytes,
+      Buffer.byteLength(JSON.stringify(Type.Object({})), "utf8"),
+      "the neighbor's empty-object parameters measure exactly their serialized JSON",
+    );
+    assert.equal(typeof request?.systemPromptBytes, "number", "full leading prompt size is recorded");
+    assert.ok((request?.systemPromptBytes ?? 0) > 0);
+    assert.ok(
+      (request?.systemPromptBytes ?? 0) >= Buffer.byteLength(request?.systemPrompt ?? "", "utf8"),
+      "systemPromptBytes covers at least the truncated recorded text",
+    );
+    const payload = records.find((record) => record.event === "before_provider_request" && record.requestIndex === 1);
+    assert.equal(typeof payload?.payloadBytes, "number", "final mock-capture payload size is recorded");
+    assert.ok((payload?.payloadBytes ?? 0) > 0);
+    // Existing behavior is preserved: keys and descriptions are unchanged by the extension.
+    assert.deepEqual(read.parameterKeys, ["limit", "offset", "path"]);
   });
 
   test("hiddenDeclarations keeps a native tool out of the request while its call still runs", async (t) => {
