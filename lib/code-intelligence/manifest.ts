@@ -119,6 +119,13 @@ type ManifestRevisionRead =
 export interface ManifestStore {
   close(): void;
   putFact(input: FactKey & { readonly payload: unknown }): FactResult;
+  /**
+   * Batched `putFact` (T19/S50): persists every valid input in ONE
+   * transaction, returning one result per input in order. Invalid inputs
+   * (bad key, unserializable or oversize payload) are reported per item and
+   * never abort the batch. Same upsert semantics as `putFact`.
+   */
+  putFactsBatch(inputs: readonly (FactKey & { readonly payload: unknown })[]): readonly FactResult[];
   getFact(key: FactKey): FactLookup;
   listFacts(filter?: { readonly contentHash?: string }): readonly BlobFact[];
   deleteFact(key: FactKey): { readonly status: "deleted"; readonly deleted: number } | { readonly status: "invalid"; readonly reason: string };
@@ -411,6 +418,32 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
     createdAt: String(row.created_at),
   });
 
+  const insertFact = db.prepare(
+    `INSERT INTO blob_facts (content_hash, parser, parser_version, kind, payload_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(content_hash, parser, parser_version, kind) DO UPDATE SET payload_json = excluded.payload_json`,
+  );
+
+  type PreparedFact =
+    | { readonly status: "prepared"; readonly kind: string; readonly json: string; readonly createdAt: string }
+    | { readonly status: "invalid"; readonly reason: string };
+
+  const prepareFact = (input: FactKey & { readonly payload: unknown }): PreparedFact => {
+    const bad = validateFactKey(input);
+    if (bad) return { status: "invalid", reason: bad.reason };
+    let json: string | undefined;
+    try { json = JSON.stringify(input.payload); } catch { return { status: "invalid", reason: "unserializable-payload" }; }
+    if (json === undefined) return { status: "invalid", reason: "unserializable-payload" };
+    if (new TextEncoder().encode(json).byteLength > maxPayloadBytes) return { status: "invalid", reason: "payload-too-large" };
+    return { status: "prepared", kind: input.kind ?? DEFAULT_KIND, json, createdAt: now() };
+  };
+
+  const storedFact = (input: FactKey & { readonly payload: unknown }, kind: string, createdAt: string): BlobFact => {
+    const existing = db.prepare("SELECT created_at FROM blob_facts WHERE content_hash = ? AND parser = ? AND parser_version = ? AND kind = ?")
+      .get(input.contentHash, input.parser, input.parserVersion, kind) as Record<string, unknown> | undefined;
+    return { contentHash: input.contentHash, parser: input.parser, parserVersion: input.parserVersion, kind, payload: input.payload, createdAt: existing ? String(existing.created_at) : createdAt };
+  };
+
   const store: ManifestStore = {
     close() {
       if (closed) return;
@@ -420,27 +453,44 @@ function createStore(db: DatabaseSync, maxPayloadBytes: number): ManifestStore {
 
     putFact(input) {
       assertOpen();
-      const bad = validateFactKey(input);
-      if (bad) return { status: "invalid", reason: bad.reason };
-      let json: string | undefined;
-      try { json = JSON.stringify(input.payload); } catch { return { status: "invalid", reason: "unserializable-payload" }; }
-      if (json === undefined) return { status: "invalid", reason: "unserializable-payload" };
-      if (new TextEncoder().encode(json).byteLength > maxPayloadBytes) return { status: "invalid", reason: "payload-too-large" };
-      const kind = input.kind ?? DEFAULT_KIND;
-      const createdAt = now();
+      const prepared = prepareFact(input);
+      if (prepared.status !== "prepared") return prepared;
+      const { kind, json, createdAt } = prepared;
       withTx(() => {
-        db.prepare(
-          `INSERT INTO blob_facts (content_hash, parser, parser_version, kind, payload_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(content_hash, parser, parser_version, kind) DO UPDATE SET payload_json = excluded.payload_json`,
-        ).run(input.contentHash, input.parser, input.parserVersion, kind, json, createdAt);
+        insertFact.run(input.contentHash, input.parser, input.parserVersion, kind, json, createdAt);
       });
-      const existing = db.prepare("SELECT created_at FROM blob_facts WHERE content_hash = ? AND parser = ? AND parser_version = ? AND kind = ?")
-        .get(input.contentHash, input.parser, input.parserVersion, kind) as Record<string, unknown> | undefined;
-      return {
-        status: "stored",
-        fact: { contentHash: input.contentHash, parser: input.parser, parserVersion: input.parserVersion, kind, payload: input.payload, createdAt: existing ? String(existing.created_at) : createdAt },
-      };
+      return { status: "stored", fact: storedFact(input, kind, createdAt) };
+    },
+
+    putFactsBatch(inputs) {
+      assertOpen();
+      const results: FactResult[] = [];
+      const rows: { index: number; kind: string; json: string; createdAt: string }[] = [];
+      const createdAt = now();
+      inputs.forEach((input, index) => {
+        const prepared = prepareFact(input);
+        if (prepared.status !== "prepared") {
+          results[index] = prepared;
+        } else {
+          rows.push({ index, kind: prepared.kind, json: prepared.json, createdAt });
+          results[index] = { status: "stored", fact: { contentHash: input.contentHash, parser: input.parser, parserVersion: input.parserVersion, kind: prepared.kind, payload: input.payload, createdAt } };
+        }
+      });
+      if (rows.length > 0) {
+        withTx(() => {
+          for (const row of rows) {
+            const input = inputs[row.index]!;
+            insertFact.run(input.contentHash, input.parser, input.parserVersion, row.kind, row.json, row.createdAt);
+          }
+        });
+        // Match putFact: report the stored row's created_at (an upsert keeps
+        // the original row's timestamp on conflict).
+        for (const row of rows) {
+          const input = inputs[row.index]!;
+          results[row.index] = { status: "stored", fact: storedFact(input, row.kind, row.createdAt) };
+        }
+      }
+      return results;
     },
 
     getFact(key) {

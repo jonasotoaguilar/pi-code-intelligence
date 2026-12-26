@@ -110,6 +110,19 @@ export { COMMENT_FACTS_PARSER, COMMENT_FACTS_PARSER_VERSION } from "./comment-in
 export const CIE_FACTS_PARSER = "cie-syntax";
 /** Default parser version; bump when backend/grammar/extraction semantics change. */
 export const CIE_FACTS_PARSER_VERSION = "v1";
+/**
+ * Bound on batched fact persistence during a refresh (T19/S50): freshly
+ * parsed persistable facts are accumulated and flushed via one store
+ * transaction per batch of this many facts, instead of one transaction per
+ * file. A refresh persisting N facts therefore runs at most
+ * ceil(N / CIE_FACT_BATCH_SIZE) fact-write transactions, plus the single
+ * `replaceManifest` transaction. Facts are flushed BEFORE the manifest
+ * publish (in their own transactions, never across the `replaceManifest`
+ * CAS boundary): if the publish is refused, the flushed facts remain
+ * unreferenced until GC grace expires — exactly as the previous per-file
+ * `putFact` behaviour left them — and never corrupt published state.
+ */
+export const CIE_FACT_BATCH_SIZE = 256;
 const FACTS_KIND = "syntax";
 
 /**
@@ -1437,10 +1450,27 @@ export class CieIndexManager {
       let reused = 0;
       let backend: SyntaxAstBackend | null | undefined;
       const grammarAvailable = new Map<string, boolean>();
+      // Batched fact persistence (T19/S50): accumulate persistable facts and
+      // flush in bounded batches of CIE_FACT_BATCH_SIZE, mirroring the
+      // already-batched replaceManifest. Flushes happen in their own
+      // transactions, always before (never across) the manifest CAS publish;
+      // a refused publish leaves unreferenced facts for GC grace, as before.
+      const pendingFacts: { path: string; contentHash: string; kind: string; payload: SyntaxFileFacts }[] = [];
+      const flushPendingFacts = (): void => {
+        if (pendingFacts.length === 0) return;
+        const batch = pendingFacts.splice(0, pendingFacts.length);
+        const results = store.putFactsBatch(batch.map((f) => ({ contentHash: f.contentHash, parser, parserVersion, kind: f.kind, payload: f.payload })));
+        batch.forEach((f, i) => {
+          const put = results[i];
+          if (put === undefined || put.status !== "stored") {
+            extraLimits.push(`cie-fact-not-cached:${f.path}:${put?.status === "invalid" ? put.reason : "unknown"}`);
+          }
+        });
+      };
 
       for (const entry of snapshot.entries) {
-        if (aborted()) return { status: "cancelled", snapshot: previousSnapshot };
-        if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
+        if (aborted()) { flushPendingFacts(); return { status: "cancelled", snapshot: previousSnapshot }; }
+        if (timedOut()) { flushPendingFacts(); return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot }; }
 
         // Resolve the grammar BEFORE any fact lookup (F05): facts are keyed
         // by grammar, so identical bytes renamed across grammars never reuse
@@ -1492,13 +1522,12 @@ export class CieIndexManager {
           extraUnresolved.push(`${entry.path}: ${facts.parseStatus}`);
         }
         if (isPersistableSyntaxFacts(facts)) {
-          const put = store.putFact({ contentHash: entry.contentHash, parser, parserVersion, kind: factsKind, payload: facts });
-          if (put.status !== "stored") {
-            extraLimits.push(`cie-fact-not-cached:${entry.path}:${put.status === "invalid" ? put.reason : "unknown"}`);
-          }
+          pendingFacts.push({ path: entry.path, contentHash: entry.contentHash, kind: factsKind, payload: facts });
+          if (pendingFacts.length >= CIE_FACT_BATCH_SIZE) flushPendingFacts();
         }
       }
 
+      flushPendingFacts();
       if (aborted()) return { status: "cancelled", snapshot: previousSnapshot };
       if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
 
