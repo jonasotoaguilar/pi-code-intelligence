@@ -493,6 +493,20 @@ test("the surface-variant arms suppress rewrite (and search) exactly as declared
   assert.equal(resolvedMin.config.features.rewrite, false);
   assert.equal(resolvedMin.diagnostics.length, 0, JSON.stringify(resolvedMin.diagnostics));
   assert.equal(ARMS.some((arm) => arm.id === "SNORW" || arm.id === "SMIN"), false, "never in the gate screen");
+  for (const arm of SURFACE_VARIANT_ARMS) {
+    for (const suiteName of ["workflow", "tooling", "arch", "hard", "repos"] as const) {
+      const suite = SUITES[suiteName];
+      assert.equal(suite.arms.some((candidate) => candidate.id === arm.id), false, `${arm.id} is in no ${suiteName} default plan`);
+      assert.ok(suite.selectableArms?.some((candidate) => candidate.id === arm.id), `${arm.id} is selectable on ${suiteName}`);
+    }
+    assert.equal(SUITES.agents.selectableArms?.some((candidate) => candidate.id === arm.id) ?? false, false, `${arm.id} is not selectable on agents`);
+  }
+  // S itself must be selectable wherever SMIN/SNORW comparisons run against it.
+  for (const suiteName of ["arch", "hard", "repos"] as const) {
+    const suite = SUITES[suiteName];
+    assert.equal(suite.arms.some((candidate) => candidate.id === "S"), false, `S is in no ${suiteName} default plan`);
+    assert.ok(suite.selectableArms?.some((candidate) => candidate.id === "S"), `S is selectable on ${suiteName}`);
+  }
 });
 
 test("the replacement-ablation arms differ from native A only by their one declared replacement", () => {
@@ -543,12 +557,12 @@ test("the replacement-ablation arms differ from native A only by their one decla
     assert.deepEqual([...plan.registered], [...replaced], `${arm.id} registers only ${replaced.join(",")}`);
     assert.deepEqual([...plan.hidden], [], `${arm.id} registers no hidden tool`);
     assert.equal(ARMS.some((candidate) => candidate.id === arm.id), false, `${arm.id} never enters the gate screen`);
-    for (const suiteName of ["workflow", "tooling"] as const) {
+    for (const suiteName of ["workflow", "tooling", "arch", "hard", "repos"] as const) {
       const suite = SUITES[suiteName];
       assert.equal(suite.arms.some((candidate) => candidate.id === arm.id), false, `${arm.id} is in no ${suiteName} default plan`);
       assert.ok(suite.selectableArms?.some((candidate) => candidate.id === arm.id), `${arm.id} is selectable on ${suiteName}`);
     }
-    for (const suiteName of ["agents", "repos", "arch", "hard"] as const) {
+    for (const suiteName of ["agents"] as const) {
       const suite = SUITES[suiteName];
       assert.equal(suite.selectableArms?.some((candidate) => candidate.id === arm.id) ?? false, false, `${arm.id} is not selectable on ${suiteName}`);
     }
