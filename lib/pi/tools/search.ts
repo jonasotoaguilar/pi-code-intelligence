@@ -270,11 +270,19 @@ export function validateSearchGranularity(input: Readonly<Record<string, unknown
  * excerpts instead. On a text or path-like query, positive `context` keeps its shipped text selection.
  *
  * Neutral values never select a route (T1): a field supplied at its shipped default —
- * `regex:false`, `ignoreCase:false`, `context:0`, `output_mode:"content"` — is exactly what
- * omitting it means, so it cannot reroute a structural or path-like query to text. This filter
- * owns route selection only: `presentGranularityFields` keeps its shipped meaning for text/path
- * execution, so an explicit neutral value on an already-effective text route still reaches the
- * provider as that value (literal, case-sensitive), and an active sibling option still selects.
+ * `regex:false`, `ignoreCase:false`, `context:0`, `output_mode:"content"` — has the same
+ * route-selection effect as omitting it, so it cannot reroute a structural or path-like query
+ * to text. Route identity is not output identity: this filter owns selection only, and
+ * `presentGranularityFields` keeps its shipped meaning for text/path execution, so any present
+ * option still takes the option execution paths (path via the bounded walker with
+ * workspace-relative paths) and the rendered answer may differ from the omitted-option host
+ * answer on the same route. On an already-effective text route an explicit neutral keeps its
+ * equivalent provider semantics — `regex:false` searches literally and `ignoreCase:false`
+ * leaves the provider's case-sensitive default in place (no `caseSensitive` argument is
+ * forced) — and a neutral beside an active sibling never neutralizes the sibling. One path
+ * precedence exception: an explicit `output_mode` on a path query (including `"content"`)
+ * keeps the path route ahead of positive-`context` text selection, as the shipped T3
+ * output-mode branch did; on a structural query `output_mode:"content"` stays neutral.
  */
 export function resolveEffectiveSearchMode(autoMode: ConcreteSearchMode, input: Readonly<Record<string, unknown>>): ConcreteSearchMode {
   const present = presentGranularityFields(input).filter((field) => {
@@ -295,6 +303,9 @@ export function resolveEffectiveSearchMode(autoMode: ConcreteSearchMode, input: 
   if (present.some((f) => f === "output_mode" || f === "include" || f === "exclude")) {
     return structural ? "text" : autoMode;
   }
+  // Path precedence (T3 branch above, preserved for the neutral content mode): an explicit
+  // `output_mode` on a path query keeps the path route ahead of positive-context text selection.
+  if (autoMode === "path" && input["output_mode"] !== undefined) return "path";
   if (present.includes("context") && !structural) return "text";
   return autoMode;
 }

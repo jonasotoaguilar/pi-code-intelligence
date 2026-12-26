@@ -1671,6 +1671,28 @@ describe("search granularity options (T1 S1-S4)", () => {
     assert.equal(structural.searches.length, 0);
   });
 
+  test("T1 regression: path query with positive context and explicit output_mode=\"content\" stays on the path route", async () => {
+    const structural = fakeStructural({ search: () => evidenceResult([]) });
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool(deps({ structural, textual })) as unknown as Registered;
+    const out = await tool.execute("t1-path-ctx1-content", { query: "src/**/*.ts", context: 1, output_mode: "content" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.equal((out["details"] as Details).mode, "path", textOf(out));
+    assert.match(textOf(out), /^\[search: mode=path\]/m);
+    assert.match(textOf(out), /src\/session\.ts/);
+    assert.match(textOf(out), /src\/middleware\.ts/);
+    assert.match(textOf(out), /src\/http\.ts/);
+    assert.doesNotMatch(textOf(out), /No matches found/, "the glob is listed as paths, not searched as a literal");
+    assert.equal(textual.searches.length, 0, "no textual provider call on the path route");
+    assert.equal(structural.searches.length, 0);
+    // Positive context alone on the same path-like query keeps its shipped text selection.
+    const textOnly = await tool.execute("t1-path-ctx1-alone", { query: "src/**/*.ts", context: 1 }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((textOnly["details"] as Details).mode, "text", textOf(textOnly));
+    // Active regex still outranks the explicit content mode on a path query.
+    const active = await tool.execute("t1-path-ctx1-regex", { query: "src/**/*.ts", context: 1, output_mode: "content", regex: true }, undefined, undefined, toolContext(fixture.root));
+    assert.equal((active["details"] as Details).mode, "text", textOf(active));
+  });
+
   test("T1 PRESERVE: active overrides and already-effective text literal behavior are unchanged", async () => {
     const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
     const makeTool = () => {
