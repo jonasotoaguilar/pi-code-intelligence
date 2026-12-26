@@ -381,6 +381,26 @@ describe("extension wiring", () => {
     assert.equal(tools(host).filter((candidate) => candidate.name === "search").length, 0);
   });
 
+  test("features.searchOperations swaps the registered search surface; default stays query-first", async () => {
+    const plain = await harness(true);
+    await emit(plain.host, "session_start", { type: "session_start", reason: "startup" }, plain.ctx);
+    const plainSearch = tools(plain.host).find((candidate) => candidate.name === "search");
+    assert.ok(plainSearch);
+    const plainParams = (plainSearch as unknown as { parameters: { properties: Record<string, unknown> } }).parameters;
+    assert.ok("query" in plainParams.properties, "gate off publishes query");
+    assert.equal("queries" in plainParams.properties, false, "gate off publishes no queries surface");
+
+    const gated = await harness(true);
+    await configure(gated.agentDir, { features: { search: true, searchOperations: true } });
+    await emit(gated.host, "session_start", { type: "session_start", reason: "startup" }, gated.ctx);
+    const gatedSearch = tools(gated.host).find((candidate) => candidate.name === "search");
+    assert.ok(gatedSearch);
+    const gatedParams = (gatedSearch as unknown as { parameters: { properties: Record<string, unknown>; required?: string[] } }).parameters;
+    assert.ok("queries" in gatedParams.properties, "gate on publishes the operations surface");
+    assert.equal("query" in gatedParams.properties, false, "gate on publishes no query-first field");
+    assert.deepEqual(gatedParams.required, ["queries"]);
+  });
+
   test("the removed Codemode batch companion is never registered, and search still registers and answers", async () => {
     const { host, ctx } = await harness(true);
     (host.pi as unknown as { getAllTools: () => unknown }).getAllTools = () => [

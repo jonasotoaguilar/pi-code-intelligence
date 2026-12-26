@@ -43,6 +43,12 @@ const features = Type.Object(
     explore: Type.Boolean(),
     /** Product baseline (unified-search-baseline S4-S5): the unified `search` tool ships on; an explicit layer may pin it off. */
     search: Type.Boolean(),
+    /**
+     * Typed search operations (T5 base, default off): when on, `search` publishes the flat
+     * `queries` operations surface instead of query-first routing. Off: the shipped
+     * query-first schema, description and routing byte-identical. Tighten-only in project layers.
+     */
+    searchOperations: Type.Boolean(),
     recall: Type.Boolean(),
     outputShaping: Type.Boolean(),
     /** Documentation and configuration retrieval; gates the `explore.content` selector. */
@@ -237,6 +243,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     incrementalResults: false,
     explore: false,
     search: true,
+    searchOperations: false,
     recall: false,
     outputShaping: false,
     knowledgeRetrieval: false,

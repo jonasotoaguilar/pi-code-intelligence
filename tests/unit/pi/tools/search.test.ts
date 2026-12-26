@@ -9,8 +9,10 @@ import { Value } from "typebox/value";
 import { ExploreResultSchema, type ExploreResult } from "../../../../contracts/tools.ts";
 import {
   SEARCH_MAX_LIMIT,
+  SEARCH_OPERATIONS_TOOL_DESCRIPTION,
   SEARCH_TOOL_NAME,
   SearchInputSchema,
+  SearchOperationsInputSchema,
   createSearchTool,
   registerSearchTool,
   structuralUnavailable,
@@ -143,6 +145,7 @@ interface DepsOptions {
   authorization?: SearchToolDeps["authorization"];
   delivered?: SearchToolDeps["delivered"];
   resolveWorkspaceFresh?: SearchToolDeps["resolveWorkspaceFresh"];
+  searchOperations?: boolean;
 }
 
 function deps(options: DepsOptions = {}): SearchToolDeps {
@@ -170,6 +173,7 @@ function deps(options: DepsOptions = {}): SearchToolDeps {
     ...(options.resolveWorkspaceFresh === undefined
       ? {}
       : { resolveWorkspaceFresh: options.resolveWorkspaceFresh }),
+    ...(options.searchOperations === undefined ? {} : { searchOperations: options.searchOperations }),
   };
 }
 
@@ -2328,5 +2332,157 @@ describe("search with the real CIE provider (providers.structural=cie compositio
     } finally {
       await cleanup();
     }
+  });
+});
+
+describe("searchOperations gate (T5 base)", () => {
+  test("gate off: schema, description and execution are the query-first surface", async () => {
+    const off = createSearchTool(deps()) as unknown as Registered;
+    const explicitOff = createSearchTool(deps({ searchOperations: false })) as unknown as Registered;
+    assert.equal(JSON.stringify(off.parameters), JSON.stringify(SearchInputSchema));
+    assert.equal(JSON.stringify(explicitOff.parameters), JSON.stringify(SearchInputSchema));
+    assert.equal(off.description, explicitOff.description);
+    assert.notEqual(off.description, SEARCH_OPERATIONS_TOOL_DESCRIPTION);
+    const out = await off.execute("ops-off", { query: "refreshSession" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(out["isError"], undefined, textOf(out));
+    assert.match(textOf(out), /mode=symbol/);
+  });
+
+  test("gate on: flat schema, no root union, queries minItems 1", () => {
+    const on = createSearchTool(deps({ searchOperations: true })) as unknown as Registered;
+    assert.equal(on.description, SEARCH_OPERATIONS_TOOL_DESCRIPTION);
+    assert.equal(JSON.stringify(on.parameters), JSON.stringify(SearchOperationsInputSchema));
+    const schema = on.parameters as Record<string, unknown>;
+    assert.equal(schema["type"], "object");
+    for (const kw of ["oneOf", "anyOf", "allOf"]) assert.equal(kw in schema, false, kw);
+    const props = schema["properties"] as Record<string, Record<string, unknown>>;
+    assert.deepEqual(Object.keys(props).sort(), ["queries", "scope", "workdir"]);
+    assert.deepEqual(schema["required"], ["queries"]);
+    assert.equal(props["queries"]?.["minItems"], 1);
+    const item = props["queries"]?.["items"] as Record<string, unknown>;
+    assert.equal(item["type"], "object");
+    for (const kw of ["oneOf", "anyOf", "allOf"]) assert.equal(kw in item, false, kw);
+    assert.deepEqual(item["required"], ["type"]);
+    const typeProp = (item["properties"] as Record<string, Record<string, unknown>>)["type"];
+    assert.deepEqual(typeProp?.["enum"], ["text", "glob", "directory", "symbol"]);
+    assert.equal(Value.Check(SearchOperationsInputSchema, { queries: [] }), false);
+    assert.equal(Value.Check(SearchOperationsInputSchema, {}), false);
+    assert.equal(Value.Check(SearchOperationsInputSchema, { queries: [{ type: "text", pattern: "x" }] }), true);
+    assert.equal(Value.Check(SearchOperationsInputSchema, { queries: [{ type: "text", pattern: "x" }], query: "y" }), false);
+  });
+
+  test("gate on: validation refusals name the field, run before providers, and leave bytes unchanged", async () => {
+    const structural = fakeStructural();
+    const textual = fakeTextual(() => evidenceResult([]));
+    const tool = createSearchTool(deps({ structural, textual, searchOperations: true })) as unknown as Registered;
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ queries: [{ type: "text", pattern: "a" }, { type: "glob", pattern: "b" }] }, /"queries" must contain exactly one/],
+      [{ queries: [{ type: "flow", name: "x" }] }, /"queries\[0\]\.type" "flow" is not an implemented operation/],
+      [{ queries: [{ type: "keywords", pattern: "x" }] }, /not an implemented operation/],
+      [{ queries: [{ type: "text", pattern: "x", name: "y" }] }, /"queries\[0\]\.name" is not allowed for type "text"/],
+      [{ queries: [{ type: "symbol", name: "x", pattern: "y" }] }, /"queries\[0\]\.pattern" is not allowed for type "symbol"/],
+      [{ queries: [{ type: "text" }] }, /"queries\[0\]\.pattern" is required/],
+      [{ queries: [{ type: "symbol", name: "" }] }, /"queries\[0\]\.name" must be a non-empty string/],
+      [{ queries: [{ type: "symbol", name: "x", relations: ["flow"] }] }, /"queries\[0\]\.relations" unsupported relation "flow"/],
+      [{ queries: [{ type: "text", pattern: "x" }], bogus: 1 }, /"bogus" is not allowed/],
+      [{ queries: [{ type: "text", pattern: "x", limit: 0 }] }, /"limit" must be an integer/],
+      [{ queries: [{ type: "text", pattern: "x", context: 1, output_mode: "count" }] }, /"context" cannot be combined/],
+    ];
+    for (const [params, pattern] of cases) {
+      const out = await tool.execute("ops-refuse", params, undefined, undefined, toolContext(fixture.root));
+      assert.equal(out["isError"], true, JSON.stringify(params));
+      assert.match(textOf(out), pattern, textOf(out));
+    }
+    assert.equal(structural.searches.length + structural.relations.length, 0, "no structural provider call");
+    assert.equal(textual.searches.length, 0, "no textual provider call");
+  });
+
+  test("gate on: text literal and regex are forced text routes, include/exclude honoured", async () => {
+    const { createRipgrepProvider } = await import("../../../../lib/providers/ripgrep.ts");
+    await fixture.write("ops-text.txt", "a+b literal\napplication/json here\nAPPLICATION/JSON upper\n");
+    const tool = createSearchTool(deps({ textual: createRipgrepProvider() as never, searchOperations: true })) as unknown as Registered;
+    const literal = await tool.execute("ops-text-lit", { queries: [{ type: "text", pattern: "a+b" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(literal["isError"], undefined, textOf(literal));
+    assert.equal((literal["details"] as Details).mode, "text");
+    assert.match(textOf(literal), /ops-text\.txt:1: a\+b literal/);
+    assert.doesNotMatch(textOf(literal), /a\+b literal[\s\S]*:2:/);
+    const regex = await tool.execute("ops-text-rx", { queries: [{ type: "text", pattern: "application/json", regex: true, ignoreCase: true, include: ["ops-text.txt"] }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(regex["isError"], undefined, textOf(regex));
+    assert.match(textOf(regex), /ops-text\.txt:2:/);
+    assert.match(textOf(regex), /ops-text\.txt:3:/);
+    const excluded = await tool.execute("ops-text-exc", { queries: [{ type: "text", pattern: "application/json", regex: true, exclude: ["ops-text.txt"] }] }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(excluded), /ops-text\.txt:/);
+    const bad = await tool.execute("ops-text-bad", { queries: [{ type: "text", pattern: "(unclosed", regex: true }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(bad["isError"], true);
+    assert.match(textOf(bad), /regex.*invalid/i);
+  });
+
+  test("gate on: glob lists paths and directory lists immediate entries with dirs marked, dotfiles included, empty honest, no structural hit", async () => {
+    await fixture.write("opsdir/file.txt", "x\n");
+    await fixture.write("opsdir/.hidden", "x\n");
+    await fixture.write("opsdir/sub/nested.txt", "x\n");
+    await mkdir(join(fixture.root, "opsempty"), { recursive: true });
+    const structural = fakeStructural();
+    const tool = createSearchTool(deps({ structural, searchOperations: true })) as unknown as Registered;
+    const glob = await tool.execute("ops-glob", { queries: [{ type: "glob", pattern: "opsdir/**/*.txt" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(glob["isError"], undefined, textOf(glob));
+    assert.equal((glob["details"] as Details).mode, "path");
+    assert.match(textOf(glob), /opsdir\/file\.txt/);
+    assert.match(textOf(glob), /opsdir\/sub\/nested\.txt/);
+    const dir = await tool.execute("ops-dir", { queries: [{ type: "directory", path: "opsdir" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(dir["isError"], undefined, textOf(dir));
+    assert.match(textOf(dir), /opsdir\/\.hidden/, textOf(dir));
+    assert.match(textOf(dir), /opsdir\/file\.txt/, textOf(dir));
+    assert.match(textOf(dir), /opsdir\/sub\//, textOf(dir));
+    assert.doesNotMatch(textOf(dir), /nested\.txt/, "immediate entries only");
+    const empty = await tool.execute("ops-dir-empty", { queries: [{ type: "directory", path: "opsempty" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(empty["isError"], undefined, textOf(empty));
+    assert.match(textOf(empty), /no match within scope\/coverage|no entries/i, textOf(empty));
+    const defaulted = await tool.execute("ops-dir-default", { queries: [{ type: "directory" }], scope: "opsdir" }, undefined, undefined, toolContext(fixture.root));
+    assert.match(textOf(defaulted), /opsdir\/file\.txt|file\.txt/, textOf(defaulted));
+    assert.equal(structural.searches.length + structural.relations.length, 0, "glob/directory never build or call CIE");
+  });
+
+  test("gate on: symbol uses structural engine, relations route, no-provider is honest (no text fallback)", async () => {
+    const structural = fakeStructural({
+      search: (q) => evidenceResult(q.term === "refreshSession" ? [refreshDefinition()] : []),
+      relationships: (q) => evidenceResult(q.symbol === "refreshSession" ? [refreshCaller()] : []),
+    });
+    const tool = createSearchTool(deps({ structural, searchOperations: true })) as unknown as Registered;
+    const symbol = await tool.execute("ops-sym", { queries: [{ type: "symbol", name: "refreshSession" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(symbol["isError"], undefined, textOf(symbol));
+    assert.match(textOf(symbol), /mode=symbol/);
+    assert.match(textOf(symbol), /src\/session\.ts/);
+    const callers = await tool.execute("ops-sym-rel", { queries: [{ type: "symbol", name: "refreshSession", relations: ["callers"] }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(callers["isError"], undefined, textOf(callers));
+    assert.match(textOf(callers), /requireSession|Caller:/, textOf(callers));
+    const absent = await tool.execute("ops-sym-absent", { queries: [{ type: "symbol", name: "noSuchSymbolXYZ" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(absent), /fallback=text/, textOf(absent));
+    assert.match(textOf(absent), /mode=symbol/, textOf(absent));
+    // No structural provider composed: honest unavailable, never lexical fallback.
+    const noProvider = fakeStructural({ open: { status: "unavailable", detail: "none composed" } });
+    const tool2 = createSearchTool(deps({ structural: noProvider, searchOperations: true })) as unknown as Registered;
+    const denied = await tool2.execute("ops-sym-none", { queries: [{ type: "symbol", name: "refreshSession" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.doesNotMatch(textOf(denied), /fallback=text|fell back to literal/, textOf(denied));
+    assert.match(textOf(denied), /unavailable|not-initialized|skipped|partial|empty/i, textOf(denied));
+  });
+
+  test("gate on: auth and scope denial reach no provider (text and symbol)", async () => {
+    const structural = fakeStructural();
+    const textual = fakeTextual(() => evidenceResult([]));
+    const deniedAuth = createSearchTool(deps({
+      structural, textual, searchOperations: true,
+      authorization: () => ({ status: "denied", denial: { code: "nope", reason: "denied for test" } }),
+    })) as unknown as Registered;
+    const a = await deniedAuth.execute("ops-auth", { queries: [{ type: "text", pattern: "x" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(a["isError"], true);
+    assert.match(textOf(a), /denied/i);
+    const tool = createSearchTool(deps({ structural, textual, searchOperations: true })) as unknown as Registered;
+    const s = await tool.execute("ops-scope", { queries: [{ type: "symbol", name: "refreshSession" }], scope: "../outside" }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(s["isError"], true, textOf(s));
+    const d = await tool.execute("ops-dir-escape", { queries: [{ type: "directory", path: "escape-link" }] }, undefined, undefined, toolContext(fixture.root));
+    assert.equal(d["isError"], true, textOf(d));
+    assert.equal(structural.searches.length + structural.relations.length, 0);
+    assert.equal(textual.searches.length, 0);
   });
 });

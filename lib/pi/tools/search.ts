@@ -41,6 +41,7 @@ import { ExploreResultSchema, type ExploreContent, type ExploreResult } from "..
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
 import {
   CALLERS_QUERY,
+  EVIDENCE_INTENTS,
   FLOW_QUERY,
   IMPACT_QUERY,
   RELATED_QUERY,
@@ -91,6 +92,11 @@ export interface SearchToolDeps extends ExploreToolDeps {
    * resolver is used (tests and uncomposed callers).
    */
   resolveWorkspaceFresh?: (cwd: string) => Promise<WorkspaceResolution>;
+  /**
+   * `features.searchOperations` (default off): publish the flat typed-operations surface
+   * instead of the query-first one. Absent/false keeps the shipped tool byte-identical.
+   */
+  searchOperations?: boolean;
 }
 
 export const SEARCH_TOOL_LABEL = "Search";
@@ -191,6 +197,155 @@ export const SearchInputSchema = Type.Object(
   { additionalProperties: false },
 );
 export type SearchInput = Static<typeof SearchInputSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Typed search operations (T5 base, `features.searchOperations`, default off) */
+/* -------------------------------------------------------------------------- */
+
+/** Implemented base operation types in this slice. No other type is advertised or accepted. */
+export const SEARCH_OPERATION_TYPES = ["text", "glob", "directory", "symbol"] as const;
+export type SearchOperationType = (typeof SEARCH_OPERATION_TYPES)[number];
+
+/** Relations a `symbol` operation may request; each maps to an existing structural route. */
+export const SEARCH_SYMBOL_RELATIONS = ["callers", "impact", "tests", "related"] as const;
+export type SearchSymbolRelation = (typeof SEARCH_SYMBOL_RELATIONS)[number];
+
+/**
+ * One flat operations item. The schema carries every field of every base type (no union at any
+ * level); the handler refuses a field that does not belong to the declared `type`, by name.
+ */
+const SearchOperationItemSchema = Type.Object(
+  {
+    type: Type.Enum(SEARCH_OPERATION_TYPES, {
+      description: 'Operation: "text" pattern match, "glob" file paths, "directory" immediate entries, "symbol" verified definition.',
+    }),
+    pattern: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "text/glob: non-empty pattern." })),
+    regex: Type.Optional(Type.Boolean({ description: "text: true = regex pattern; absent/false = literal." })),
+    ignoreCase: Type.Optional(Type.Boolean({ description: "text: true = case-insensitive." })),
+    context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "text: lines around matches (0-5)." })),
+    limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000, description: "Maximum entries returned (per operation)." })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000, description: "Entries to skip before limit." })),
+    output_mode: Type.Optional(Type.Union([Type.Literal("content"), Type.Literal("files_with_matches"), Type.Literal("count")], { description: 'text: "content" (default), "files_with_matches", or "count".' })),
+    include: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Keep workspace-relative path/glob matches only." })),
+    exclude: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 1, maxItems: 8, description: "Drop workspace-relative path/glob matches." })),
+    path: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "directory: workspace-relative directory; omit = scope/cwd." })),
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "symbol: exact symbol name." })),
+    relations: Type.Optional(Type.Array(Type.Enum(SEARCH_SYMBOL_RELATIONS), { minItems: 1, maxItems: 4, uniqueItems: true, description: "symbol: subset of callers/impact/tests/related." })),
+  },
+  { additionalProperties: false },
+);
+
+export const SearchOperationsInputSchema = Type.Object(
+  {
+    queries: Type.Array(SearchOperationItemSchema, {
+      minItems: 1,
+      description: "Exactly one typed operation in this slice; multiple operations are refused until the batch planner (T6). Make separate calls for separate operations.",
+    }),
+    scope: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: 'Restrict inside the resolved workspace, e.g. "src"; omit = all.' })),
+    workdir: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "Target workspace/worktree resolved against the call cwd." })),
+  },
+  { additionalProperties: false },
+);
+export type SearchOperationsInput = Static<typeof SearchOperationsInputSchema>;
+
+/** Gate-on description: name each operation and its one call form, at the decision point. */
+export const SEARCH_OPERATIONS_TOOL_DESCRIPTION =
+  "Typed search operations: pass exactly one queries item per call. " +
+  'text: search({queries:[{type:"text",pattern:"application/json"}]}) literal by default; regex:true for a regex pattern, ignoreCase/context/limit/offset/output_mode/include/exclude as named. ' +
+  'glob: search({queries:[{type:"glob",pattern:"src/**/*.ts"}]}) lists matching file paths. ' +
+  'directory: search({queries:[{type:"directory",path:"src"}]}) lists immediate entries only; directories end with /. ' +
+  'symbol: search({queries:[{type:"symbol",name:"refreshSession",relations:["callers"]}]}) returns the verified definition and requested relations (callers/impact/tests/related). ' +
+  "scope/workdir restrict or target the search. Multiple queries items are refused in this slice: make separate calls.";
+
+export const SEARCH_OPERATIONS_PROMPT_GUIDELINES: readonly string[] = [
+  "search typed operations: one queries item per call; text for matches, glob for paths, directory for immediate entries, symbol for definition/relations.",
+];
+
+const OPERATION_FIELDS: Readonly<Record<SearchOperationType, readonly string[]>> = {
+  text: ["type", "pattern", "regex", "ignoreCase", "include", "exclude", "context", "limit", "offset", "output_mode"],
+  glob: ["type", "pattern", "include", "exclude", "limit", "offset"],
+  directory: ["type", "path", "include", "exclude", "limit", "offset"],
+  symbol: ["type", "name", "relations"],
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const nonEmptyString = (value: unknown, field: string): string | undefined =>
+  typeof value === "string" && value.length > 0 && value.length <= 500
+    ? undefined
+    : `"${field}" must be a non-empty string of at most 500 characters`;
+
+/**
+ * Validates a gate-on operations input before any authorization, workspace, provider or read:
+ * unknown root/item fields, cross-type fields, unsupported types/relations and bad values are
+ * refused by name. Returns the first named refusal, or `undefined` when the input is usable.
+ */
+export function validateSearchOperationsInput(raw: unknown): string | undefined {
+  if (!isRecord(raw)) return `"queries" is required: pass exactly one typed operation`;
+  for (const key of Object.keys(raw)) {
+    if (key !== "queries" && key !== "scope" && key !== "workdir") return `"${key}" is not allowed`;
+  }
+  for (const field of ["scope", "workdir"] as const) {
+    if (raw[field] !== undefined) {
+      const error = nonEmptyString(raw[field], field);
+      if (error !== undefined) return error;
+    }
+  }
+  const queries = raw["queries"];
+  if (!Array.isArray(queries) || queries.length === 0) {
+    return `"queries" must be a non-empty array with exactly one operation`;
+  }
+  if (queries.length > 1) {
+    return `"queries" must contain exactly one operation in this slice; multiple operations are refused until the batch planner (T6) is implemented; make separate search calls`;
+  }
+  const item = queries[0];
+  if (!isRecord(item)) return `"queries[0]" must be an object with a "type"`;
+  const type = item["type"];
+  if (type === undefined) return `"queries[0].type" is required`;
+  if (typeof type !== "string" || !(SEARCH_OPERATION_TYPES as readonly string[]).includes(type)) {
+    return `"queries[0].type" ${JSON.stringify(type)} is not an implemented operation; implemented types are ${SEARCH_OPERATION_TYPES.map((t) => `"${t}"`).join(", ")}`;
+  }
+  const operationType = type as SearchOperationType;
+  for (const key of Object.keys(item)) {
+    if (!OPERATION_FIELDS[operationType].includes(key)) {
+      return `"queries[0].${key}" is not allowed for type "${operationType}"`;
+    }
+  }
+  if (operationType === "text" || operationType === "glob") {
+    const error = nonEmptyString(item["pattern"], "queries[0].pattern");
+    if (error !== undefined) return item["pattern"] === undefined ? `"queries[0].pattern" is required` : error;
+  }
+  if (operationType === "symbol") {
+    const error = nonEmptyString(item["name"], "queries[0].name");
+    if (error !== undefined) return item["name"] === undefined ? `"queries[0].name" is required` : error;
+  }
+  if (operationType === "directory" && item["path"] !== undefined) {
+    const error = nonEmptyString(item["path"], "queries[0].path");
+    if (error !== undefined) return error;
+  }
+  if (operationType === "symbol" && item["relations"] !== undefined) {
+    const relations = item["relations"];
+    if (!Array.isArray(relations) || relations.length === 0) {
+      return `"queries[0].relations" must be a non-empty subset of ${SEARCH_SYMBOL_RELATIONS.map((r) => `"${r}"`).join(", ")}; omit it for a definition only`;
+    }
+    const seen = new Set<string>();
+    for (const relation of relations) {
+      if (typeof relation !== "string" || !(SEARCH_SYMBOL_RELATIONS as readonly string[]).includes(relation)) {
+        return `"queries[0].relations" unsupported relation ${JSON.stringify(relation)}; supported relations are ${SEARCH_SYMBOL_RELATIONS.map((r) => `"${r}"`).join(", ")}`;
+      }
+      if (seen.has(relation)) return `"queries[0].relations" duplicate relation "${relation}"`;
+      seen.add(relation);
+    }
+  }
+  const granularityError = validateSearchGranularity(item);
+  if (granularityError !== undefined) return granularityError;
+  if (operationType === "text") {
+    const refusal = granularityRefusalForMode("text", item);
+    if (refusal !== undefined) return refusal;
+  }
+  return undefined;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Granularity options (T1): additive text/path controls, absent = shipped   */
@@ -933,6 +1088,7 @@ export function createSearchTool(
     signal: AbortSignal | undefined,
     ctx: unknown,
     intents: readonly EvidenceIntent[],
+    runOpts?: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean },
   ): Promise<SearchOutcome> {
     // A multi-intent query appends its canonical intents to the route header; a single-intent
     // query keeps the shipped header byte-identical.
@@ -1517,6 +1673,47 @@ export function createSearchTool(
       return finish(matches, walkTruncated);
     };
 
+    /**
+     * The gate-on `directory` operation: immediate, non-recursive entries of the validated
+     * target (scope/cwd by default), dotfiles included (the walk-excluded names aside),
+     * symlinks never followed or listed, include/exclude applied on workspace-relative
+     * paths, directories marked with a trailing `/`. No provider is consulted.
+     */
+    const directoryOutcome = async (patternIn: string): Promise<SearchOutcome> => {
+      const anchor = scopeRoot ?? workspace.root;
+      const cap = params.limit ?? SEARCH_PATH_LIMIT;
+      const target = patternIn === "." || patternIn === "" ? anchor : join(anchor, patternIn);
+      const workspaceRelative = relative(workspace.root, target).split("\\").join("/");
+      const guarded = await resolveReadablePath({ ...authorizedScope, readRoots: [anchor] }, workspace, workspaceRelative === "" ? "." : workspaceRelative);
+      if (guarded.status === "denied") return deniedPath(`path query "${params.query}" is not readable (${guarded.detail})`);
+      const render = (abs: string, isDir: boolean): string => {
+        const rel = relative(workspace.root, abs).split("\\").join("/");
+        return isDir ? `${rel}/` : rel;
+      };
+      const finishEntries = (entries: Array<{ readonly abs: string; readonly isDir: boolean }>): SearchOutcome => {
+        const filtered = entries
+          .filter((e) => pathMatchesGranularityFilters(relative(workspace.root, e.abs).split("\\").join("/"), params.include, params.exclude))
+          .sort((a, b) => (render(a.abs, a.isDir) < render(b.abs, b.isDir) ? -1 : 1));
+        if (offset > 0 && offset >= filtered.length) {
+          return { text: `${scopedHeader}\n[search: offset=${String(offset)} is past the end (${String(filtered.length)} ${filtered.length === 1 ? "entry" : "entries"}); no entries at this offset]`, details: { mode } };
+        }
+        const windowed = filtered.slice(offset, offset + cap);
+        const footer = filtered.length > offset + windowed.length ? `\n[search: limit=${String(cap)} reached; ${String(filtered.length - offset - windowed.length)} more entries omitted]` : "";
+        if (windowed.length === 0) return { text: `${scopedHeader}\nNo entries found${footer}\n${EMPTY_NOTE}`, details: { mode } };
+        return { text: `${scopedHeader}\n${windowed.map((e) => render(e.abs, e.isDir)).join("\n")}${footer}`, details: { mode } };
+      };
+      const info = await lstat(guarded.realPath).catch(() => undefined);
+      if (info === undefined || info.isSymbolicLink()) return finishEntries([]);
+      if (info.isFile()) return finishEntries([{ abs: guarded.realPath, isDir: false }]);
+      if (!info.isDirectory()) return finishEntries([]);
+      const entries = await readdir(guarded.realPath, { withFileTypes: true }).catch(() => undefined);
+      if (entries === undefined) return finishEntries([]);
+      const listed = entries
+        .filter((e) => !e.isSymbolicLink() && e.name !== ".git" && e.name !== "node_modules")
+        .map((e) => ({ abs: join(guarded.realPath, e.name), isDir: e.isDirectory() }));
+      return finishEntries(listed);
+    };
+
     if (mode === "text") {
       if (hasGranularity) return providerTextOutcome();
       const text = await hostText(literalTerm(params.query));
@@ -1529,6 +1726,7 @@ export function createSearchTool(
       if ("denied" in checked) {
         return deniedPath(checked.denied);
       }
+      if (runOpts?.directoryListing === true) return directoryOutcome(checked.pattern);
       if (hasGranularity) return walkerPathOutcome(checked.pattern);
       let text: string;
       if (!GLOB_CHARS.test(checked.pattern) && scopePath === undefined) {
@@ -1607,6 +1805,7 @@ export function createSearchTool(
         };
       }
       if (
+        runOpts?.suppressStructuralFallback !== true &&
         !controller.signal.aborted && result.outcome !== "timeout" && result.outcome !== "cancelled" &&
         result.groups.length === 0 && structuralUnavailable(result)
       ) {
@@ -1725,15 +1924,94 @@ export function createSearchTool(
     }
   }
 
+  const operationsOn = deps.searchOperations === true;
+
+  /**
+   * Gate-on execution: validate first (no authorization/workspace/provider is consulted for a
+   * refused input), then translate the single typed operation onto the shipped routes with a
+   * forced mode — text never degrades to structural auto-routing, glob/directory take the
+   * path route, and symbol takes the structural pipeline with fallback suppressed.
+   */
+  async function executeOperations(
+    toolCallId: string,
+    rawParams: unknown,
+    signal: AbortSignal | undefined,
+    ctx: unknown,
+  ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchToolDetails; structuredContent?: ExploreResult; isError?: boolean }> {
+    const toolContext = ctx as ToolSessionContext | undefined;
+    const rawItem = isRecord(rawParams) && Array.isArray(rawParams["queries"]) ? rawParams["queries"][0] : undefined;
+    const rawType = isRecord(rawItem) ? rawItem["type"] : undefined;
+    const fallbackMode: ConcreteSearchMode =
+      rawType === "text" ? "text" : rawType === "glob" || rawType === "directory" ? "path" : "symbol";
+    const errorResult = (text: string, mode: ConcreteSearchMode) => ({
+      content: [{ type: "text" as const, text }],
+      details: { mode },
+      isError: true,
+    });
+    const validationError = validateSearchOperationsInput(rawParams);
+    if (validationError !== undefined) {
+      return errorResult(`[search: mode=${fallbackMode}]\nError: ${validationError}\n${STOP_ERROR_LINE}`, fallbackMode);
+    }
+    const input = rawParams as { queries: Array<Record<string, unknown>>; scope?: string; workdir?: string };
+    const item = input.queries[0]!;
+    const type = item["type"] as SearchOperationType;
+    const shared = {
+      ...(input.scope === undefined ? {} : { scope: input.scope }),
+      ...(input.workdir === undefined ? {} : { workdir: input.workdir }),
+    };
+    const pick = <K extends string>(keys: readonly K[]): Partial<Record<K, unknown>> => {
+      const out: Partial<Record<K, unknown>> = {};
+      for (const key of keys) if (item[key] !== undefined) out[key] = item[key];
+      return out;
+    };
+    let params: SearchInput;
+    let mode: ConcreteSearchMode;
+    let intents: readonly EvidenceIntent[] = [];
+    let runOpts: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean } | undefined;
+    if (type === "text") {
+      mode = "text";
+      params = { query: item["pattern"] as string, ...shared, ...pick(["regex", "ignoreCase", "context", "limit", "offset", "output_mode", "include", "exclude"] as const) } as SearchInput;
+    } else if (type === "glob") {
+      mode = "path";
+      params = { query: item["pattern"] as string, ...shared, ...pick(["include", "exclude", "limit", "offset"] as const) } as SearchInput;
+    } else if (type === "directory") {
+      mode = "path";
+      params = { query: (item["path"] as string | undefined) ?? ".", ...shared, ...pick(["include", "exclude", "limit", "offset"] as const) } as SearchInput;
+      runOpts = { directoryListing: true };
+    } else {
+      const relations = ((item["relations"] as string[] | undefined) ?? []) as SearchSymbolRelation[];
+      intents = EVIDENCE_INTENTS.filter((candidate) => relations.includes(candidate as SearchSymbolRelation)) as EvidenceIntent[];
+      mode = relations.includes("tests") ? "tests" : relations.includes("callers") ? "callers" : relations.includes("impact") ? "impact" : relations.includes("related") ? "related" : "symbol";
+      params = { query: item["name"] as string, ...shared } as SearchInput;
+      runOpts = { suppressStructuralFallback: true };
+    }
+    const withIntents = (details: SearchToolDetails): SearchToolDetails => intents.length > 1 ? { ...details, intents } : details;
+    try {
+      const outcome = await run(toolCallId, params, mode, signal ?? toolContext?.signal, ctx, intents, runOpts);
+      return {
+        content: [{ type: "text", text: outcome.text }],
+        details: withIntents(outcome.details),
+        ...(outcome.structured === undefined ? {} : { structuredContent: outcome.structured }),
+        ...(outcome.isError === true ? { isError: true } : {}),
+      };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const header = intents.length > 1 ? `[search: mode=${mode} intents=${intents.join("+")}]` : `[search: mode=${mode}]`;
+      return errorResult(`${header}\nError: ${detail}\n${STOP_ERROR_LINE}`, mode);
+    }
+  }
+
+
   return {
     name: SEARCH_TOOL_NAME,
     label: SEARCH_TOOL_LABEL,
-    description: SEARCH_TOOL_DESCRIPTION,
+    description: operationsOn ? SEARCH_OPERATIONS_TOOL_DESCRIPTION : SEARCH_TOOL_DESCRIPTION,
     promptSnippet: SEARCH_PROMPT_SNIPPET,
-    promptGuidelines: [...SEARCH_PROMPT_GUIDELINES],
-    parameters: SearchInputSchema,
+    promptGuidelines: operationsOn ? [...SEARCH_OPERATIONS_PROMPT_GUIDELINES] : [...SEARCH_PROMPT_GUIDELINES],
+    parameters: (operationsOn ? SearchOperationsInputSchema : SearchInputSchema) as typeof SearchInputSchema,
     outputSchema: ExploreResultSchema,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      if (operationsOn) return executeOperations(toolCallId, params, signal, ctx);
       const toolContext = ctx as ToolSessionContext | undefined;
       const mode: ConcreteSearchMode =
         params.query === undefined || params.query.trim().length === 0

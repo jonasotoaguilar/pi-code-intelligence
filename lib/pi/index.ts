@@ -2038,6 +2038,7 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           telemetry: () => box.state.telemetry,
           knowledgeRetrieval: box.state.config.features.knowledgeRetrieval === true,
           plannerBudgets: box.state.config.features.plannerBudgets === true,
+          searchOperations: box.state.config.features.searchOperations === true,
           defaultContent: box.state.config.explore.defaultContent,
         }).registered;
       }

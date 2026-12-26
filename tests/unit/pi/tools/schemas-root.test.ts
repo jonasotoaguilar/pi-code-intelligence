@@ -25,6 +25,7 @@ import { createGrepReplacementTool } from "../../../../lib/pi/tools/grep.ts";
 import { createReadReplacementTool } from "../../../../lib/pi/tools/read.ts";
 import { createRecallTool } from "../../../../lib/pi/tools/recall.ts";
 import { createRewriteTool } from "../../../../lib/pi/tools/rewrite-tool.ts";
+import { createSearchTool } from "../../../../lib/pi/tools/search.ts";
 import { createTestEvidenceTool } from "../../../../lib/pi/tools/test-evidence.ts";
 import type { WorkspaceResolution } from "../../../../lib/workspace/identity.ts";
 
@@ -68,6 +69,9 @@ function registeredSchemas(): RegisteredSchema[] {
     schemaOf(createRecallTool({ recallService: () => undefined })),
     schemaOf(createTestEvidenceTool({ enabled: () => false, store: () => undefined, workspaceId: () => undefined })),
     schemaOf(createRewriteTool({ activeWorkspace: async () => undefined }).definition),
+    // Both `search` surfaces: query-first (gate off) and typed operations (gate on).
+    schemaOf(createSearchTool({ resolveWorkspace: unresolvedWorkspace })),
+    schemaOf(createSearchTool({ resolveWorkspace: unresolvedWorkspace, searchOperations: true })),
   ];
 }
 

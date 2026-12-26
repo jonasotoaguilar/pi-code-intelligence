@@ -24,6 +24,7 @@ describe("DEFAULT_CONFIG", () => {
         incrementalResults: false,
         explore: false,
         search: true,
+        searchOperations: false,
         recall: false,
         outputShaping: false,
         knowledgeRetrieval: false,
@@ -146,6 +147,19 @@ describe("DEFAULT_CONFIG", () => {
       );
       assert.equal(validateConfigLayer({ features: { [key]: "yes" } }).ok, false);
     }
+  });
+
+  it("keeps the search operations flag off until turned on explicitly, tighten-only in project layers", () => {
+    assert.equal(DEFAULT_CONFIG.features.searchOperations, false);
+    assert.equal(resolve().sources["features.searchOperations"], "default");
+    const enabled = resolve({ projectTrusted: true, session: { features: { searchOperations: true } } });
+    assert.equal(enabled.config.features.searchOperations, true);
+    assert.equal(enabled.sources["features.searchOperations"], "session");
+    assert.deepEqual(enabled.diagnostics, []);
+    const widen = resolve({ projectTrusted: true, project: { features: { searchOperations: true } } });
+    assert.equal(widen.config.features.searchOperations, false);
+    assert.deepEqual(widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path), ["features.searchOperations"]);
+    assert.equal(validateConfigLayer({ features: { searchOperations: "yes" } }).ok, false);
   });
 
   it("ships cie as the structural provider by default; the removed value is invalid", () => {
