@@ -460,6 +460,23 @@ export interface ArgumentCounts {
 }
 
 /**
+ * What a cell's bash calls were made of, read segment by segment instead of by first word only.
+ * Present on `CellMetrics` only when the cell ran at least one bash call.
+ */
+export interface ShellCommandMetrics {
+  /** Shell segments across every bash call (`cd x && rg y` is two). */
+  readonly segments: number;
+  /** Program word per segment, counted (`cd`, `rg`, `head`). Env assignments are stripped. */
+  readonly programs: Readonly<Record<string, number>>;
+  /** Calls holding a construct whose intent cannot be read (inline script, heredoc, unbalanced quote). */
+  readonly opaqueCalls: number;
+  /** Calls with a definite mutation signal (`sed -i`, `tee`, `patch`, a file redirect, a mutating git verb). */
+  readonly mutationCalls: number;
+  /** Opaque calls that could have mutated anything; never counted as a landed mutation. */
+  readonly possibleMutationCalls: number;
+}
+
+/**
  * What a cell had spent before its first successful mutation landed. The snapshot is taken when
  * that mutation call started (its decision point), so later activity never enters it. Absent on
  * `CellMetrics` when no mutation ever succeeded: an unmutated cell has no pre-mutation cost to
@@ -593,6 +610,8 @@ export interface CellMetrics {
   readonly preMutation?: PreMutationMetrics;
   /** Search-adoption counters; absent on records written before this instrumentation. */
   readonly searchAdoption?: SearchAdoptionMetrics;
+  /** Shell segmentation counters; absent when the cell ran no bash call or predates them. */
+  readonly shellCommands?: ShellCommandMetrics;
 }
 
 /** One finalized tool result: model-visible text bytes and a 16-hex SHA-256 prefix. */
@@ -600,6 +619,10 @@ export interface ToolResultSummary {
   readonly tool: string;
   readonly bytes: number;
   readonly hash: string;
+  /** True when the result came from a call inside another tool (CodeMode nested call). */
+  readonly nested: boolean;
+  /** UTF-8 bytes of `structuredContent` when the result carried one; absent otherwise. */
+  readonly structuredBytes?: number;
 }
 
 /** Default seed for the paired report's deterministic task-clustered bootstrap resampling. */
