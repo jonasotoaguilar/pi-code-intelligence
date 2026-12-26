@@ -39,7 +39,13 @@ import Type from "typebox";
 
 import type { Evidence, EvidenceOutcome, ExtractedUnit, ExtractionState } from "../../../contracts/evidence.ts";
 import type { KnowledgeProvider, StructuralProvider } from "../../../contracts/ports.ts";
-import type { ExploreItem, ExploreResult } from "../../../contracts/tools.ts";
+import {
+  ReadStructuredResultSchema,
+  type ExploreItem,
+  type ExploreResult,
+  type ReadStructuredOperation,
+  type ReadStructuredResult,
+} from "../../../contracts/tools.ts";
 import type { RequestContext } from "../../../contracts/workspace.ts";
 import {
   annotationBlock,
@@ -449,6 +455,12 @@ export interface ReadReplacementDeps {
    * the read→read/evidence arms below wake when it reads true. Read live per call.
    */
   contextReuse?(): boolean;
+  /**
+   * Canonical structured output (T6c): `true` (or a live accessor reading it) makes the
+   * tool declare `ReadStructuredResultSchema` and emit matching `structuredContent`;
+   * absent/false keeps the host's own output schema and string structured content.
+   */
+  structuredToolOutputs?: boolean | (() => boolean);
   /**
    * The session evidence registry (ADR-0016 B). Wired together with `contextReuse`: a
    * gate-on plain read records its delivered window here (bounded, session-scoped), and a
@@ -1726,6 +1738,113 @@ interface ReadOutcome {
   readonly structuredContent: ReadExecuteResult["structuredContent"];
 }
 
+function structuredOutputsOn(deps: ReadReplacementDeps): boolean {
+  try {
+    const value = deps.structuredToolOutputs;
+    return typeof value === "function" ? value() === true : value === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Delivered line count of a host text payload, excluding its trailing paging notice. */
+function deliveredLineCount(text: string): number {
+  const body = text.replace(HOST_READ_NOTICE_SUFFIX, "");
+  if (body === "") return 0;
+  const count = body.split("\n").length;
+  return body.endsWith("\n") ? count - 1 : count;
+}
+
+function outlineSymbolsOf(details: ReadReplacementDetails): ReadStructuredOperation["symbols"] {
+  const symbols = (details as ReadOutlineDetails | undefined)?.symbols;
+  if (!Array.isArray(symbols)) return undefined;
+  return symbols.map((s) => ({ kind: s.kind, name: s.name, signature: s.signature ?? "", startLine: s.startLine, endLine: s.endLine }));
+}
+
+/** The canonical operation for one finished read item; ranges only where a producer located them. */
+function readStructuredOperation(
+  index: number,
+  params: ReadBatchItem & { readonly path: string },
+  outcome: ReadOutcome,
+): ReadStructuredOperation {
+  const selector = selectorOf(params);
+  const kind: ReadStructuredOperation["kind"] =
+    params.outline === true && selector.status === "none"
+      ? "outline"
+      : selector.status === "selector"
+        ? selector.kind
+        : params.offset !== undefined || params.limit !== undefined
+          ? "range"
+          : "file";
+  // The host's own structured text is exact; a nested (Code Mode) native call can deliver
+  // an empty structured string for a ranged read while its text block is intact, so the
+  // operation's own delivered text is the fallback — never an invented payload.
+  const text =
+    typeof outcome.structuredContent === "string" && outcome.structuredContent !== ""
+      ? outcome.structuredContent
+      : outcome.text !== ""
+        ? outcome.text
+        : typeof outcome.structuredContent === "string"
+          ? outcome.structuredContent
+          : undefined;
+  const range = rangeOf(outcome.details);
+  const truncation = (outcome.details as ReadToolDetails | undefined)?.truncation;
+  let startLine = range.startLine;
+  let endLine = range.endLine;
+  if (startLine === undefined && (kind === "file" || kind === "range") && text !== undefined) {
+    const requested = params.offset;
+    const start = typeof requested === "number" && Number.isFinite(requested) && requested >= 1 ? Math.floor(requested) : 1;
+    const count =
+      truncation?.truncated === true && typeof truncation.outputLines === "number"
+        ? truncation.outputLines
+        : deliveredLineCount(text);
+    if (count > 0) {
+      startLine = start;
+      endLine = start + count - 1;
+    }
+  }
+  const symbols = kind === "outline" ? outlineSymbolsOf(outcome.details) : undefined;
+  return {
+    index,
+    kind,
+    ...(selector.status === "selector" ? { selector: selector.kind, value: selector.value } : {}),
+    status: "read",
+    ...(text === undefined ? {} : { text }),
+    ...(startLine === undefined ? {} : { startLine }),
+    ...(endLine === undefined ? {} : { endLine }),
+    ...(symbols === undefined ? {} : { symbols }),
+    ...(truncation?.truncated === true ? { truncated: true } : {}),
+  };
+}
+
+/** The canonical operation for an item that was not read or errored, with no fabricated text/range. */
+function failedReadOperation(
+  index: number,
+  item: ReadBatchItem,
+  status: "not-read" | "error",
+  error?: string,
+): ReadStructuredOperation {
+  const selector = selectorOf(item);
+  return {
+    index,
+    kind:
+      item.outline === true && selector.status === "none"
+        ? "outline"
+        : selector.status === "selector"
+          ? selector.kind
+          : item.offset !== undefined || item.limit !== undefined
+            ? "range"
+            : "file",
+    ...(selector.status === "selector" ? { selector: selector.kind, value: selector.value } : {}),
+    status,
+    ...(error === undefined ? {} : { error }),
+  };
+}
+
+function readStructuredResult(path: string, operations: readonly ReadStructuredOperation[], omitted: number): ReadStructuredResult {
+  return { schemaVersion: "read-structured.v1", path, operations: [...operations], omitted };
+}
+
 /**
  * The replacement. Everything the host defines is inherited from its own definition; only the
  * parameter set (three selectors and the batch form) and the execution differ, and the native
@@ -2112,14 +2231,21 @@ export function createReadReplacementTool(
     signal: AbortSignal | undefined,
     onUpdate: Parameters<ReadExecute>[3],
     ctx: Parameters<ReadExecute>[4],
-  ): Promise<{ readonly block: string; readonly bytes: number; readonly details: ReadBatchItemDetails }> {
+  ): Promise<{
+    readonly block: string;
+    readonly bytes: number;
+    readonly details: ReadBatchItemDetails;
+    readonly operation: ReadStructuredOperation;
+  }> {
     try {
       const outcome = await readOne(toolCallId, { ...item, path }, signal, onUpdate, ctx, true);
+      const operation = readStructuredOperation(index, { ...item, path }, outcome);
       const block = `${readBatchItemHeader(index, total, outcome.label)}\n${outcome.text}`;
       const selector = selectorOf(item);
       return {
         block,
         bytes: Buffer.byteLength(block, "utf8"),
+        operation,
         details: {
           path,
           status: "read",
@@ -2136,15 +2262,16 @@ export function createReadReplacementTool(
       return {
         block,
         bytes: Buffer.byteLength(block, "utf8"),
+        operation: failedReadOperation(index, item, "error", message),
         details: { path, status: "error", error: message },
       };
     }
   }
 
   /** The single-operation result shape: native untouched for a plain read, the symbol header where one belongs. */
-  function singleResult(outcome: ReadOutcome): ReadExecuteResult {
+  function singleResult(outcome: ReadOutcome, structured?: ReadStructuredResult): ReadExecuteResult {
     if (outcome.native !== undefined) {
-      return outcome.native;
+      return structured === undefined ? outcome.native : { ...outcome.native, structuredContent: structured };
     }
     const isSymbol =
       outcome.details !== undefined && "selector" in outcome.details && outcome.details.selector === "symbol";
@@ -2153,7 +2280,7 @@ export function createReadReplacementTool(
         { type: "text" as const, text: isSymbol ? `[read: ${outcome.label}]\n${outcome.text}` : outcome.text },
       ],
       details: outcome.details,
-      structuredContent: outcome.structuredContent,
+      structuredContent: structured ?? outcome.structuredContent,
     };
   }
 
@@ -2177,10 +2304,28 @@ export function createReadReplacementTool(
           throw new Error(carried ? readMissingPathMessage(params) : READ_PATH_REQUIRED_MESSAGE);
         }
         if (params.outline === true) {
-          return await readExplicitOutline(params.path, signal, ctx);
+          const outlined = await readExplicitOutline(params.path, signal, ctx);
+          if (!structuredOutputsOn(deps)) return outlined;
+          return {
+            ...outlined,
+            structuredContent: readStructuredResult(params.path, [
+              {
+                index: 1,
+                kind: "outline",
+                status: "read",
+                text: outlined.content[0]?.type === "text" ? outlined.content[0].text : undefined,
+                symbols: outlineSymbolsOf(outlined.details as ReadReplacementDetails),
+              },
+            ], 0),
+          };
         }
         const outcome = await readOne(toolCallId, { path: params.path }, signal, onUpdate, ctx, true);
-        return singleResult(outcome);
+        return singleResult(
+          outcome,
+          structuredOutputsOn(deps)
+            ? readStructuredResult(params.path, [readStructuredOperation(1, { path: params.path }, outcome)], 0)
+            : undefined,
+        );
       }
       // Legacy top-level fields beside an explicit reads list cannot be honoured per file, so
       // they are refused by name instead of silently dropped or merged.
@@ -2206,10 +2351,16 @@ export function createReadReplacementTool(
       if (batch.length === 1) {
         const item = batch[0] as ReadBatchItem;
         const outcome = await readOne(toolCallId, { ...item, path }, signal, onUpdate, ctx, true);
-        return singleResult(outcome);
+        return singleResult(
+          outcome,
+          structuredOutputsOn(deps)
+            ? readStructuredResult(path, [readStructuredOperation(1, { ...item, path }, outcome)], 0)
+            : undefined,
+        );
       }
       const blocks: string[] = [];
       const items: ReadBatchItemDetails[] = [];
+      const operations: ReadStructuredOperation[] = [];
       let used = 0;
       let omitted = 0;
       for (const [position, item] of batch.entries()) {
@@ -2224,13 +2375,15 @@ export function createReadReplacementTool(
         // always returned, because that case is the plain read.
         if (position > 0 && used + read.bytes > READ_BATCH_MAX_BYTES) {
           omitted = batch.length - position;
-          for (const _rest of batch.slice(position)) {
+          for (const [restOffset, rest] of batch.slice(position).entries()) {
             items.push({ path, status: "not-read" });
+            operations.push(failedReadOperation(position + restOffset + 1, rest, "not-read"));
           }
           break;
         }
         blocks.push(read.block);
         items.push(read.details);
+        operations.push(read.operation);
         used += read.bytes + 2;
       }
       if (omitted > 0) {
@@ -2240,7 +2393,7 @@ export function createReadReplacementTool(
       return {
         content: [{ type: "text", text }],
         details: { items, omitted },
-        structuredContent: text,
+        structuredContent: structuredOutputsOn(deps) ? readStructuredResult(path, operations, omitted) : text,
       };
     };
 
@@ -2253,6 +2406,18 @@ export function createReadReplacementTool(
     prepareArguments: prepareReadReplacementArguments,
     execute,
   };
+  // Gate-on only: declare the canonical output schema. A live accessor decides per read of
+  // the property (the composition wires the session flag); gate-off keeps the host's own.
+  if (typeof deps.structuredToolOutputs === "function") {
+    const readDep = deps.structuredToolOutputs;
+    Object.defineProperty(definition, "outputSchema", {
+      enumerable: true,
+      configurable: true,
+      get: () => (readDep() === true ? ReadStructuredResultSchema : nativeRead.outputSchema),
+    });
+  } else if (deps.structuredToolOutputs === true) {
+    (definition as unknown as Record<string, unknown>)["outputSchema"] = ReadStructuredResultSchema;
+  }
   /**
    * One cast, at the seam: the host's own renderers are typed for its details, and they read only
    * their own fields, so a selector result draws exactly as a native one does. Everything else is

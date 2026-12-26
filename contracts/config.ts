@@ -56,6 +56,13 @@ const features = Type.Object(
      * query-first schema, description and routing byte-identical. Tighten-only in project layers.
      */
     searchOperations: Type.Boolean(),
+    /**
+     * Canonical structured tool outputs (T6c, default off): when on, the owned `read`/`edit`
+     * replacements declare a versioned `outputSchema` and emit matching `structuredContent`
+     * alongside the unchanged direct text/details. Off: shipped schemas, descriptions and
+     * payloads byte-identical. Tighten-only in project layers.
+     */
+    structuredToolOutputs: Type.Boolean(),
     recall: Type.Boolean(),
     outputShaping: Type.Boolean(),
     /** Documentation and configuration retrieval; gates the `explore.content` selector. */
@@ -259,6 +266,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
     explore: false,
     search: true,
     searchOperations: false,
+    structuredToolOutputs: false,
     recall: false,
     outputShaping: false,
     knowledgeRetrieval: false,

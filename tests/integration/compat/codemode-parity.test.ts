@@ -487,6 +487,74 @@ text("OPPATHS>>>" + JSON.stringify(glob?.blocks?.map((b) => b.path) ?? []));
     assert.match(result, /OPPATHS>>>.*src\/alpha\.ts/, result);
   });
 
+  // T6c pinned-host probe (1.10.0, mock transport, no network/model): with
+  // `features.structuredToolOutputs` on, a Code Mode script receives the canonical
+  // read/edit objects (never the rendered string) for plain, ranged, delegated and owned
+  // calls, an unstructured failure still rejects, and a direct call keeps its text/details
+  // beside the same structured object.
+  test("gate-on codemode read/edit receive canonical structured objects; direct calls unaffected (T6c)", async (t) => {
+    const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;
+    if (pinned === undefined) {
+      t.skip("the pinned Pi bundle cannot run: gate-on structured outputs case skipped");
+      return;
+    }
+    const script = `
+const fmtValue = (value) => "fulfilled>>>" + typeof value + ">>>" + (value?.schemaVersion ?? "-")
+  + ">>>" + (value?.operations?.map((o) => o.kind + ":" + o.status + ":" + String(o.startLine ?? "-") + "-" + String(o.endLine ?? "-")).join(",") ?? "-")
+  + ">>>" + (value?.source ?? "-") + ">>>" + String(value?.changed ?? "-")
+  + ">>>" + (value?.edits?.map((e) => e.kind + ":" + String(e.occurrences ?? "-")).join(",") ?? "-");
+const fmt = (entry) => entry.status !== "fulfilled"
+  ? "rejected>>>" + String(entry.reason?.message ?? entry.reason).slice(0, 80)
+  : fmtValue(entry.value);
+// Reads first (parallel, as the shipped parity script does), then edits: a read racing
+// an edit of the same file in one allSettled batch can stream an empty ranged payload
+// on the pinned host, which is a fixture race, not a structured-output property.
+const readValues = await Promise.all([
+  tools.read({ path: "${ALPHA}", reads: [{ offset: 1, limit: 2 }] }),
+  tools.read({ path: "${BETA}" }),
+]);
+const editSettled = await Promise.allSettled([
+  tools.edit({ path: "${ALPHA}", edits: [{ oldText: "return value + 1;", newText: "return value + 2;" }] }),
+  tools.edit({ path: "${BETA}", edits: [{ oldText: "input", newText: "value", replace_all: true }] }),
+]);
+const missingSettled = await Promise.allSettled([tools.read({ path: "${MISSING}" })]);
+const lines = [...readValues.map(fmtValue), ...editSettled.map(fmt), ...missingSettled.map(fmt)];
+text("STCASES>>>\\n" + lines.join("\\n"));
+text("STTEXT>>>" + String(readValues[0]?.operations?.[0]?.text ?? "-"));
+`;
+    const run = await runCase({
+      label: "codemode-structured",
+      config: { ...REPLACEMENTS, features: { structuredToolOutputs: true } },
+      plan: {
+        steps: [
+          { calls: [{ tool: "codemode", args: { code: script }, callId: "script" }] },
+          { calls: [{ tool: "read", args: { path: ALPHA }, callId: "direct-read" }] },
+        ],
+        finalText: "codemode structured complete",
+      },
+      tools: "read,grep,edit,codemode",
+      binary: pinned,
+    });
+    assertStarted(run);
+    const result = text(resultOf(run, "probe-script"));
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+    const lines = result.split("\n").filter((line) => line.startsWith("fulfilled>>>") || line.startsWith("rejected>>>"));
+    assert.equal(lines.length, 5, `expected 5 settled lines:\n${result}`);
+    assert.ok(lines[0]?.startsWith("fulfilled>>>object>>>read-structured.v1>>>range:read:1-2>>>"), `ranged read case: ${lines[0]}`);
+    assert.ok(lines[1]?.startsWith("fulfilled>>>object>>>read-structured.v1>>>file:read:1-"), `whole-file read case: ${lines[1]}`);
+    assert.ok(lines[2]?.startsWith("fulfilled>>>object>>>edit-structured.v1>>>->>>delegated>>>true>>>text:-"), `delegated edit case: ${lines[2]}`);
+    assert.ok(lines[3]?.startsWith("fulfilled>>>object>>>edit-structured.v1>>>->>>owned>>>true>>>text:2"), `owned edit case: ${lines[3]}`);
+    assert.ok(lines[4]?.startsWith("rejected>>>"), `missing read still rejects: ${lines[4]}`);
+    assert.match(sectionOf(result, "STTEXT"), /alphaSymbol/, "script received the exact ranged operation text");
+    const direct = resultOf(run, "probe-direct-read");
+    assert.equal(direct?.isError, false, `direct read errored: ${text(direct)}`);
+    assert.match(text(direct), /alphaSymbol/, "direct model text is kept beside the structured object");
+    for (const key of ["schemaVersion", "path", "operations"]) {
+      assert.ok(direct?.structuredKeys?.includes(key), `direct structuredContent lacks ${key}: ${JSON.stringify(direct?.structuredKeys)}`);
+    }
+  });
+
   // T7 catalog consolidation on the pinned host: hideTools registers same-name
   // `exposure: "hidden"` definitions for grep/find/ls under the ADR-0012 gate. The pinned
   // 1.10.0 host excludes hidden tools from the active set (no direct declarations) and from

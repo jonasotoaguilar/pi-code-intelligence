@@ -148,6 +148,13 @@ const AUDITED_DEFAULTS: Readonly<Record<string, DefaultEntry>> = {
       "Typed search operations (T5 base, roadmap S2-S3): `lib/pi/index.ts` reads it at search registration and passes it as the `searchOperations` dep; while on, `search` publishes the flat `queries` operations surface (exactly one text/glob/directory/symbol item per call in this slice, multiple refused until the T6 batch planner) instead of query-first routing, reusing the shipped authorization/scope/providers and output shapes. It ships off because no arm has measured the typed surface against corrected query-first; with it off the shipped schema, description, routing and results are byte-identical. Tighten-only in project layers (derived from the features schema keys)",
     readers: [{ path: "lib/pi/index.ts", symbol: "features.searchOperations" }],
   },
+  "features.structuredToolOutputs": {
+    value: false,
+    status: "alive",
+    evidence:
+      "Canonical structured tool outputs (T6c, roadmap S2-S3): `lib/pi/index.ts` reads it live and passes it as the `structuredToolOutputs` dep to the owned `read`/`edit` replacements; while on, those tools declare versioned `ReadStructuredResultSchema`/`EditStructuredResultSchema` output schemas and emit matching `structuredContent` beside the unchanged direct text/details. It ships off because no arm has measured the gate-on surface yet; with it off the shipped schemas, descriptions and payloads are byte-identical. Tighten-only in project layers (derived from the features schema keys)",
+    readers: [{ path: "lib/pi/index.ts", symbol: "features.structuredToolOutputs" }],
+  },
   "features.recall": {
     value: false,
     status: "off-until-gate",
@@ -479,6 +486,7 @@ describe("shipped defaults (B04 audit)", () => {
       "features.searchOperations",
       "features.semanticIntelligence",
       "features.staticAnalysis",
+      "features.structuredToolOutputs",
       "features.testIntelligence",
       "features.verificationContext",
     ]);

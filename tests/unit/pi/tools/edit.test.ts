@@ -862,6 +862,64 @@ describe("legacy prepare compatibility regressions", () => {
 });
 
 
+describe("structuredToolOutputs gate (T6c)", () => {
+  async function gated(): Promise<typeof import("../../../../contracts/tools.ts")> {
+    return await import("../../../../contracts/tools.ts");
+  }
+  test("gate off keeps the native result byte-identical and declares no added outputSchema", async () => {
+    const r = scratchRoot(); write(r, "a.txt", SAMPLE);
+    const ours = await call(harness(), { path: "a.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, r);
+    const t = harness() as unknown as Record<string, unknown>;
+    const n = native(r) as unknown as Record<string, unknown>;
+    assert.deepEqual(t["outputSchema"], n["outputSchema"], "gate-off declaration is the host's own");
+    assert.equal(ours["structuredContent"], undefined, "gate-off delegated result is the host's own shape");
+  });
+  test("gate on owned replace_all carries canonical facts and keeps direct text/details", async () => {
+    const { EditStructuredResultSchema } = await gated();
+    const r1 = scratchRoot(); write(r1, "a.txt", "x x\n");
+    const plain = await call(harness(), { path: "a.txt", edits: [{ oldText: "x", newText: "y", replace_all: true }] }, r1);
+    const r2 = scratchRoot(); write(r2, "a.txt", "x x\n");
+    const tool = createEditReplacementTool({ structuredToolOutputs: true }) as unknown as Registered & { outputSchema?: unknown };
+    assert.equal(tool.outputSchema, EditStructuredResultSchema);
+    const ours = await call(tool, { path: "a.txt", edits: [{ oldText: "x", newText: "y", replace_all: true }] }, r2);
+    assert.deepEqual(ours["content"], plain["content"]);
+    assert.deepEqual(ours["details"], plain["details"]);
+    const sc = ours["structuredContent"] as Record<string, unknown>;
+    assert.equal(Value.Check(EditStructuredResultSchema, sc), true, JSON.stringify(Value.Errors(EditStructuredResultSchema, sc)));
+    assert.equal(sc["schemaVersion"], "edit-structured.v1");
+    assert.equal(sc["path"], "a.txt");
+    assert.equal(sc["changed"], true);
+    assert.equal(sc["source"], "owned");
+    const edits = sc["edits"] as Array<Record<string, unknown>>;
+    assert.equal(edits[0]?.["kind"], "text");
+    assert.equal(edits[0]?.["occurrences"], 2);
+    assert.equal(edits[0]?.["status"], "applied");
+  });
+  test("gate on delegated text carries path/changed/source without fabricated occurrences", async () => {
+    const { EditStructuredResultSchema } = await gated();
+    const r = scratchRoot(); write(r, "a.txt", SAMPLE);
+    const tool = createEditReplacementTool({ structuredToolOutputs: true });
+    const ours = await call(tool as unknown as Registered, { path: "a.txt", edits: [{ oldText: "BETA", newText: "beta" }] }, r);
+    const sc = ours["structuredContent"] as Record<string, unknown>;
+    assert.equal(Value.Check(EditStructuredResultSchema, sc), true, JSON.stringify(Value.Errors(EditStructuredResultSchema, sc)));
+    assert.equal(sc["changed"], true);
+    assert.equal(sc["source"], "delegated");
+    const edits = sc["edits"] as Array<Record<string, unknown>>;
+    assert.equal(edits[0]?.["occurrences"], undefined);
+    assert.equal(read(r, "a.txt"), "ALPHA\nbeta\nGAMMA\n");
+  });
+  test("gate on error and no-change still reject with nothing changed (no false success)", async () => {
+    const r = scratchRoot(); write(r, "a.txt", SAMPLE);
+    const tool = createEditReplacementTool({ structuredToolOutputs: true });
+    const message = await rejection(tool as unknown as Registered, { path: "a.txt", edits: [{ oldText: "ABSENT", newText: "x" }] }, r);
+    assert.match(message, /nothing was changed|matched 0 times|Could not|not found/i);
+    assert.equal(read(r, "a.txt"), SAMPLE);
+    const mk = await rejection(tool as unknown as Registered, { path: "a.txt", edits: [{ oldText: "ALPHA", newText: "ALPHA" }] }, r);
+    assert.match(mk, /identical|matched/i);
+    assert.equal(read(r, "a.txt"), SAMPLE);
+  });
+});
+
 describe("owned atomic write symlink preservation", () => {
   test("owned edit keeps the symlink and updates its referent", async () => {
     const root = scratchRoot();

@@ -25,6 +25,7 @@ describe("DEFAULT_CONFIG", () => {
         explore: false,
         search: true,
         searchOperations: false,
+        structuredToolOutputs: false,
         recall: false,
         outputShaping: false,
         knowledgeRetrieval: false,
@@ -160,6 +161,19 @@ describe("DEFAULT_CONFIG", () => {
     assert.equal(widen.config.features.searchOperations, false);
     assert.deepEqual(widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path), ["features.searchOperations"]);
     assert.equal(validateConfigLayer({ features: { searchOperations: "yes" } }).ok, false);
+  });
+
+  it("keeps the structured tool outputs flag off until turned on explicitly, tighten-only in project layers", () => {
+    assert.equal(DEFAULT_CONFIG.features.structuredToolOutputs, false);
+    assert.equal(resolve().sources["features.structuredToolOutputs"], "default");
+    const enabled = resolve({ projectTrusted: true, session: { features: { structuredToolOutputs: true } }});
+    assert.equal(enabled.config.features.structuredToolOutputs, true);
+    assert.equal(enabled.sources["features.structuredToolOutputs"], "session");
+    assert.deepEqual(enabled.diagnostics, []);
+    const widen = resolve({ projectTrusted: true, project: { features: { structuredToolOutputs: true } } });
+    assert.equal(widen.config.features.structuredToolOutputs, false);
+    assert.deepEqual(widen.diagnostics.filter((d) => d.code === "protected").map((d) => d.path), ["features.structuredToolOutputs"]);
+    assert.equal(validateConfigLayer({ features: { structuredToolOutputs: "yes" } }).ok, false);
   });
 
   it("ships cie as the structural provider by default; the removed value is invalid", () => {

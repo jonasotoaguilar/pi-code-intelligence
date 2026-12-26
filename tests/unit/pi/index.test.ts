@@ -8,6 +8,7 @@ import { after, describe, test } from "node:test";
 import { registerCodeIntelligence, structuralProviders, type RegisterOptions } from "../../../lib/pi/index.ts";
 import type { ContextEngineCallInfo } from "../../../lib/intelligence/context/engine.ts";
 import { resolveConfig } from "../../../contracts/config.ts";
+import { EditStructuredResultSchema, ReadStructuredResultSchema } from "../../../contracts/tools.ts";
 import { LATEST_SCHEMA_VERSION } from "../../../lib/storage/sqlite/migrations.ts";
 import { PROMPT_SECTION_ID } from "../../../lib/policy/compose.ts";
 import type { PromptHookDiagnostics } from "../../../lib/pi/prompts/index.ts";
@@ -400,6 +401,32 @@ describe("extension wiring", () => {
     assert.ok("queries" in gatedParams.properties, "gate on publishes the operations surface");
     assert.equal("query" in gatedParams.properties, false, "gate on publishes no query-first field");
     assert.deepEqual(gatedParams.required, ["queries"]);
+  });
+
+  test("features.structuredToolOutputs swaps read/edit output schemas at the composition; default stays native", async () => {
+    const plain = await harness(true);
+    await emit(plain.host, "session_start", { type: "session_start", reason: "startup" }, plain.ctx);
+    const plainRead = tools(plain.host).find((c) => c.name === "read") as unknown as { outputSchema?: unknown } | undefined;
+    const plainEdit = tools(plain.host).find((c) => c.name === "edit") as unknown as { outputSchema?: unknown } | undefined;
+    assert.ok(plainRead, "read replacement registered");
+    assert.notEqual(plainRead.outputSchema, ReadStructuredResultSchema, "gate off keeps the host read outputSchema");
+    assert.notEqual(plainEdit?.outputSchema, EditStructuredResultSchema, "gate off keeps the host edit outputSchema");
+
+    const gated = await harness(true);
+    await configure(gated.agentDir, { features: { structuredToolOutputs: true } });
+    await writeFile(join(gated.cwd, "sample.txt"), "ALPHA\nBETA\n", "utf8");
+    await emit(gated.host, "session_start", { type: "session_start", reason: "startup" }, gated.ctx);
+    const gatedRead = tools(gated.host).find((c) => c.name === "read") as unknown as {
+      outputSchema?: unknown;
+      execute(id: string, params: unknown, signal?: unknown, onUpdate?: unknown, ctx?: unknown): Promise<Record<string, unknown>>;
+    } | undefined;
+    const gatedEdit = tools(gated.host).find((c) => c.name === "edit") as unknown as { outputSchema?: unknown } | undefined;
+    assert.equal(gatedRead?.outputSchema, ReadStructuredResultSchema, "gate on declares the canonical read schema");
+    assert.equal(gatedEdit?.outputSchema, EditStructuredResultSchema, "gate on declares the canonical edit schema");
+    const result = await gatedRead!.execute("call-structured", { path: "sample.txt" }, undefined, undefined, gated.ctx);
+    const sc = result["structuredContent"] as Record<string, unknown> | undefined;
+    assert.equal(sc?.["schemaVersion"], "read-structured.v1");
+    assert.match(JSON.stringify(result["content"]), /ALPHA/, "direct text is kept beside the object");
   });
 
   test("the removed Codemode batch companion is never registered, and search still registers and answers", async () => {

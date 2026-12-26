@@ -8,6 +8,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG, type Config, type ConfigDiagnostic, type ConfigLayerName } from "../../contracts/config.ts";
 import type { CommandRunner, StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import type { RequestContext } from "../../contracts/workspace.ts";
+import { EditStructuredResultSchema, ReadStructuredResultSchema } from "../../contracts/tools.ts";
 import { createCodeIntelligenceProvider } from "../providers/code-intelligence.ts";
 import { createCieIndexManager, type CieIndexManager } from "../code-intelligence/indexer.ts";
 import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
@@ -324,6 +325,21 @@ interface SessionContextLike {
     getLeafId?: () => string | null;
   };
   isProjectTrusted?: () => boolean;
+}
+
+/**
+ * Re-applies the live gate-on `outputSchema` after the description-loadout spread, which
+ * would otherwise freeze the factory's accessor at registration (the idle default). Gate
+ * off, the property is the shipped host value the spread captured.
+ */
+function withLiveStructuredOutputSchema<T extends object>(tool: T, gateOn: () => boolean, gateSchema: unknown): T {
+  const shipped = (tool as unknown as Record<string, unknown>)["outputSchema"];
+  Object.defineProperty(tool, "outputSchema", {
+    enumerable: true,
+    configurable: true,
+    get: () => (gateOn() ? gateSchema : shipped),
+  });
+  return tool;
 }
 
 function gateFlags(config: Config): Record<string, boolean> {
@@ -1734,13 +1750,15 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // description seam has to ride on it, and a hook can only live on the definition.
     loadoutCarriers.push(READ_REPLACEMENT_TOOL_NAME);
     pi.registerTool(
-      withDescriptionLoadout(
+      withLiveStructuredOutputSchema(
+        withDescriptionLoadout(
         createReadReplacementTool({
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           delivered: deliveredFunctions,
           snapshots: readSnapshots,
           evidence: evidenceRegistry,
           contextReuse: () => box.state.config.features.contextReuse === true,
+          structuredToolOutputs: () => box.state.config.features.structuredToolOutputs === true,
           defaults: () => ({
             role: box.state.config.roles.default,
             modelProfile: box.state.config.modelProfiles.default,
@@ -1752,7 +1770,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           // E02: the annotation arm, read live so a reloaded configuration is obeyed.
           augmentation: () => box.state.config.features.augmentation,
         }),
-        descriptionLoadout,
+          descriptionLoadout,
+        ),
+        () => box.state.config.features.structuredToolOutputs === true,
+        ReadStructuredResultSchema,
       ),
     );
   }
@@ -1799,8 +1820,10 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
     // every error string stay the host's. The replacement adds `files` and says it is not atomic.
     loadoutCarriers.push(EDIT_REPLACEMENT_TOOL_NAME);
     pi.registerTool(
-      withDescriptionLoadout(
-        createEditReplacementTool({
+      withLiveStructuredOutputSchema(
+        withDescriptionLoadout(
+          createEditReplacementTool({
+          structuredToolOutputs: () => box.state.config.features.structuredToolOutputs === true,
           autoTest: async (request) => (await autoTestController.runMutation(request)).summary,
           snapshots: readSnapshots,
           // The `symbol` form takes the same authorization `read` takes, without explore's own
@@ -1808,8 +1831,11 @@ export function registerCodeIntelligence(pi: ExtensionAPI, options: RegisterOpti
           resolveWorkspace: (cwd) => workspaceCache.resolve(cwd),
           authorization: () =>
             authorizationPlan(box.state, pi, { lazyIndex: false }),
-        }),
-        descriptionLoadout,
+          }),
+          descriptionLoadout,
+        ),
+        () => box.state.config.features.structuredToolOutputs === true,
+        EditStructuredResultSchema,
       ),
     );
   }

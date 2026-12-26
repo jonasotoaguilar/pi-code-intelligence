@@ -75,6 +75,11 @@ import {
 import type { WorkspaceResolution } from "../../workspace/identity.ts";
 import type { ExplorePlan } from "./explore.ts";
 import { cwdOf } from "./session-context.ts";
+import {
+  EditStructuredResultSchema,
+  type EditStructuredOperation,
+  type EditStructuredResult,
+} from "../../../contracts/tools.ts";
 import { SYMBOL_RESOLUTION_NEXT_STEP, resolveSymbolRange } from "./read.ts";
 
 export const EDIT_REPLACEMENT_TOOL_NAME = "edit";
@@ -351,6 +356,12 @@ export interface EditReplacementDeps {
   authorization?(): ExplorePlan;
   editDefinition?(cwd: string): NativeEditDefinition;
   autoTest?(request: EditAutoTestRequest): Promise<string | undefined>;
+  /**
+   * Canonical structured output (T6c): `true` (or a live accessor reading it) makes the
+   * tool declare `EditStructuredResultSchema` and emit matching `structuredContent`;
+   * absent/false keeps the host's own result shape byte for byte.
+   */
+  structuredToolOutputs?: boolean | (() => boolean);
 }
 
 /* Legacy normalization (prepareArguments + handler safety net) */
@@ -1058,6 +1069,57 @@ function definitionFor(deps: EditReplacementDeps, ctx: unknown): NativeEditDefin
   return deps.editDefinition === undefined ? createEditToolDefinition(cwd) : deps.editDefinition(cwd);
 }
 
+function editStructuredOn(deps: EditReplacementDeps): boolean {
+  try {
+    const value = deps.structuredToolOutputs;
+    return typeof value === "function" ? value() === true : value === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Canonical facts for an owned success, from the engine's own per-item details. */
+function ownedStructuredResult(path: string, detailsList: readonly EditItemDetails[]): EditStructuredResult {
+  return {
+    schemaVersion: "edit-structured.v1",
+    path,
+    changed: true,
+    source: "owned",
+    edits: detailsList.map((details, i): EditStructuredOperation => {
+      const base = { index: i + 1, status: "applied" as const };
+      if (details.kind === "text") return { ...base, kind: "text", occurrences: details.occurrences };
+      if (details.kind === "lines") return { ...base, kind: "lines", range: details.range, replacedLines: details.replacedLines };
+      return {
+        ...base,
+        kind: "symbol",
+        range: details.range,
+        replacedLines: details.replacedLines,
+        symbol: details.symbol,
+        part: details.part,
+        ...(details.relativePath === undefined ? {} : { relativePath: details.relativePath }),
+      };
+    }),
+  };
+}
+
+/** Canonical facts for a host-delegated result; counts the host did not report stay absent. */
+function delegatedStructuredResult(path: string, items: readonly ValidatedItem[], result: Record<string, unknown>): EditStructuredResult {
+  const failed = result["isError"] === true;
+  const details = (typeof result["details"] === "object" && result["details"] !== null ? result["details"] : {}) as Record<string, unknown>;
+  return {
+    schemaVersion: "edit-structured.v1",
+    path,
+    changed: !failed,
+    source: "delegated",
+    edits: failed
+      ? []
+      : items.map((_item, i): EditStructuredOperation => ({ index: i + 1, kind: "text", status: "applied" })),
+    ...(typeof details["diff"] === "string" ? { diff: details["diff"] } : {}),
+    ...(typeof details["patch"] === "string" ? { patch: details["patch"] } : {}),
+    ...(typeof details["firstChangedLine"] === "number" ? { firstChangedLine: details["firstChangedLine"] } : {}),
+  };
+}
+
 export function createEditReplacementTool(
   deps: EditReplacementDeps = {},
 ): ToolDefinition<typeof EditReplacementInputSchema, EditReplacementDetails> {
@@ -1093,8 +1155,15 @@ export function createEditReplacementTool(
         toolCallId,
         signal,
       );
-      if (summary === undefined) return result;
-      return appendSummaryToResult(result as unknown as Record<string, unknown>, summary) as unknown as EditExecuteResult;
+      const finalResult =
+        summary === undefined
+          ? result
+          : appendSummaryToResult(result as unknown as Record<string, unknown>, summary);
+      if (!editStructuredOn(deps)) return finalResult as unknown as EditExecuteResult;
+      return {
+        ...(finalResult as unknown as Record<string, unknown>),
+        structuredContent: delegatedStructuredResult(path, items, result as unknown as Record<string, unknown>),
+      } as unknown as EditExecuteResult;
     }
 
     const symbolResolverFor = (_toolCallId: string, sig: AbortSignal | undefined, context: unknown): SymbolResolver =>
@@ -1155,7 +1224,9 @@ export function createEditReplacementTool(
       details: ownedDetails,
     };
     const summary = await autoTestSummaryFor(deps, [path], cwdOf(ctx), toolCallId, signal);
-    return (summary === undefined ? result : appendSummaryToResult(result, summary)) as unknown as EditExecuteResult;
+    const finalOwned = (summary === undefined ? result : appendSummaryToResult(result, summary)) as Record<string, unknown>;
+    if (!editStructuredOn(deps)) return finalOwned as unknown as EditExecuteResult;
+    return { ...finalOwned, structuredContent: ownedStructuredResult(path, detailsList) } as unknown as EditExecuteResult;
   };
 
   const definition = {
@@ -1167,6 +1238,18 @@ export function createEditReplacementTool(
     parameters: EditReplacementInputSchema,
     execute,
   };
+  // Gate-on only: declare the canonical output schema; gate-off adds no key the host lacks.
+  if (typeof deps.structuredToolOutputs === "function") {
+    const readDep = deps.structuredToolOutputs;
+    const nativeOutputSchema = (nativeEdit as unknown as Record<string, unknown>)["outputSchema"];
+    Object.defineProperty(definition, "outputSchema", {
+      enumerable: true,
+      configurable: true,
+      get: () => (readDep() === true ? EditStructuredResultSchema : nativeOutputSchema),
+    });
+  } else if (deps.structuredToolOutputs === true) {
+    (definition as unknown as Record<string, unknown>)["outputSchema"] = EditStructuredResultSchema;
+  }
   return definition as unknown as ToolDefinition<typeof EditReplacementInputSchema, EditReplacementDetails>;
 }
 

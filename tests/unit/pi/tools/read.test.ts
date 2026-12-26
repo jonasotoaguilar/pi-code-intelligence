@@ -985,6 +985,75 @@ describe("read snapshots (T1): exact host-stream bytes, internal only", () => {
   });
 });
 
+describe("structuredToolOutputs gate (T6c)", () => {
+  function gatedHarness(): Registered {
+    return createReadReplacementTool({
+      resolveWorkspace: async () => resolved(),
+      structuredToolOutputs: true,
+    }) as unknown as Registered;
+  }
+  test("gate off keeps the native outputSchema and string structuredContent", async () => {
+    const tool = harness();
+    const native = createReadToolDefinition(root) as unknown as Registered;
+    assert.deepEqual(tool.outputSchema, native.outputSchema);
+    const result = await call(tool, { path: "sample.txt" });
+    assert.equal(typeof result["structuredContent"], "string");
+  });
+  test("gate on declares the canonical schema and wraps a plain read without changing direct text/details", async () => {
+    const { ReadStructuredResultSchema } = await import("../../../../contracts/tools.ts");
+    const tool = gatedHarness();
+    assert.equal(tool.outputSchema, ReadStructuredResultSchema);
+    const plain = await call(harness(), { path: "sample.txt" });
+    const gated = await call(tool, { path: "sample.txt" });
+    assert.deepEqual(gated["content"], plain["content"]);
+    assert.deepEqual(gated["details"], plain["details"]);
+    const sc = gated["structuredContent"] as Record<string, unknown>;
+    assert.equal(Value.Check(ReadStructuredResultSchema, sc), true, JSON.stringify(Value.Errors(ReadStructuredResultSchema, sc)));
+    assert.equal(sc["schemaVersion"], "read-structured.v1");
+    assert.equal(sc["path"], "sample.txt");
+    const ops = sc["operations"] as Array<Record<string, unknown>>;
+    assert.equal(ops.length, 1);
+    assert.equal(ops[0]?.["kind"], "file");
+    assert.equal(ops[0]?.["status"], "read");
+    assert.match(String(ops[0]?.["text"]), /ALPHA/);
+    assert.equal(ops[0]?.["startLine"], 1);
+  });
+  test("gate on: ranged reads[] and selector keep exact text and honest ranges", async () => {
+    const { ReadStructuredResultSchema } = await import("../../../../contracts/tools.ts");
+    const tool = gatedHarness();
+    const ranged = await call(tool, { path: "sample.txt", reads: [{ offset: 2, limit: 1 }] });
+    const sc = ranged["structuredContent"] as { operations: Array<Record<string, unknown>> };
+    assert.equal(Value.Check(ReadStructuredResultSchema, ranged["structuredContent"]), true);
+    assert.equal(sc.operations[0]?.["kind"], "range");
+    assert.equal(sc.operations[0]?.["startLine"], 2);
+    assert.equal(sc.operations[0]?.["endLine"], 2);
+    assert.match(String(sc.operations[0]?.["text"]), /BETA_MARKER/);
+    const sel = await call(tool, { path: "docs/handbook.md", section: "Setup" });
+    const selSc = sel["structuredContent"] as { operations: Array<Record<string, unknown>> };
+    assert.equal(Value.Check(ReadStructuredResultSchema, sel["structuredContent"]), true);
+    assert.equal(selSc.operations[0]?.["kind"], "section");
+    assert.equal(selSc.operations[0]?.["selector"], "section");
+    assert.equal(selSc.operations[0]?.["value"], "Setup");
+    assert.equal(typeof selSc.operations[0]?.["startLine"], "number");
+  });
+  test("gate on: multi reads[] operations carry per-item status incl. error and omitted keeps", async () => {
+    const { ReadStructuredResultSchema } = await import("../../../../contracts/tools.ts");
+    const tool = gatedHarness();
+    const result = await call(tool, {
+      path: "sample.txt",
+      reads: [{ offset: 1, limit: 1 }, { section: "Nope" }, { offset: 3, limit: 1 }],
+    });
+    assert.equal(Value.Check(ReadStructuredResultSchema, result["structuredContent"]), true, JSON.stringify(Value.Errors(ReadStructuredResultSchema, result["structuredContent"])));
+    const sc = result["structuredContent"] as { operations: Array<Record<string, unknown>>; omitted: number };
+    // reads[] items obtain annotate=true internally; a section miss on a txt file is a per-item error.
+    assert.equal(sc.operations.length, 3);
+    assert.equal(sc.operations[0]?.["status"], "read");
+    assert.equal(sc.operations[2]?.["status"], "read");
+    assert.ok(["error", "read"].includes(String(sc.operations[1]?.["status"])));
+    if (sc.operations[1]?.["status"] === "error") assert.match(String(sc.operations[1]?.["error"]), /section/);
+  });
+});
+
 describe("registration", () => {
   test("exactly one tool named read is registered", () => {
     const tools: Registered[] = [];
