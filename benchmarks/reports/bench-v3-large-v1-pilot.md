@@ -210,3 +210,55 @@ untested for ast-grep/fastify. What blocked a signal:
    arm does a larger confirmation (per §4 projection) become worth funding.
 
 No code was modified and nothing was committed for this analysis.
+
+## 6. Probe defect fix (post-pilot, spend 0)
+
+The test-1 proxy assertion (`every reference file changed`, test name "the files the
+behaviour belongs to all changed") was replaced in all six `large-*.test.ts` probes with
+an equivalence-preserving gate (S16): **at least one editable file differs from HEAD**
+(`changed.length >= 1` over the task's editable list), while the runner's protected-path
+check and every behavioural assertion are unchanged. No probe requires any specific file:
+the pilot's 6/6 behavioural passes prove equivalent implementations can concentrate the
+fix in fewer files than the reference change, so a required-file rule would reintroduce
+the defect. Per probe:
+
+| Probe | Gate before | Gate after | Behavioural assertions |
+|---|---|---|---|
+| large-zoekt-fffd | all 3 files | ≥1 of bits/indexdata/matchiter | unchanged (adapted Go test) |
+| large-zoekt-bm25 | both files | ≥1 of matchiter/matchtree | unchanged |
+| large-astgrep-outline | both files | ≥1 of template/extractor | unchanged (2 adapted Rust tests) |
+| large-astgrep-verify | all 3 files | ≥1 of error_context/verify/find_file | unchanged (exit 8 + wording are prompt-specified) |
+| large-fastify-query | both listed files | ≥1 of errors/handle-request/errors.d.ts (now mirrors editable list) | unchanged (registry retired, inject() cases) |
+| large-fastify-clamp | both files | ≥1 of error-handler/error-status | unchanged (inject() status cases) |
+
+Other over-strict checks audited: none found beyond test 1. The remaining exact
+assertions (ast-grep exit code 8 and error wording; fastify error codes
+`FST_ERR_ROUTE_MISSING_CONTENT_TYPE` / `FST_ERR_CTP_EMPTY_JSON_BODY`; outline snapshot
+strings via the pre-existing parent helper) are either stated in the prompt or exercised
+through pre-existing public surfaces, so S16 permits them. A unit test in
+`tests/unit/benchmarks/agents/large-v1.test.ts` pins: no probe contains "all changed" or a
+per-file "must be edited" requirement, every probe keeps the `changed.length >= 1` gate
+plus ≥2 node tests, each probe's `FILES` mirrors the task's editable list, and a named
+behavioural anchor per probe survives.
+
+RED/GREEN evidence (offline scratch clones of the zoekt cache clone, 2026 pilot follow-up;
+scratch dirs `/tmp/large-v1-zoekt.2ONvuI`, `/tmp/large-v1-zoekt-bm25.lUYF3G`):
+
+- zoekt-fffd at parent `a6b078d`: RED — both tests fail (gate: "at least one of
+  index/bits.go, index/indexdata.go, index/matchiter.go must be edited"; behavioural Go
+  test fails). With all reference source files: GREEN (2 pass / 0 fail). With any single
+  reference file or pair applied: gate passes but behavioural test still fails — the
+  reference hunks happen to be split across all three files, which is a property of the
+  reference implementation, not a probe requirement; pilot cells passed behaviourally
+  with alternative implementations touching fewer files.
+- zoekt-bm25 at parent `e395e03`: RED — both tests fail. GREEN with **only
+  `index/matchtree.go`** from the reference change applied (`index/matchiter.go`
+  untouched): 2 pass / 0 fail — the subset-solution case the old gate rejected.
+- ast-grep (Rust) and fastify (JS) probes were not re-run in scratch: fastify needs a
+  fresh `npm install` and ast-grep a cargo build, so per the task they are covered by the
+  unit-test logic pin above plus the unchanged behavioural assertions; their gate change
+  is textually identical to the zoekt-proven one.
+
+Protected-path protection was not loosened: `protectedPaths: ["."]` with the editable
+exemption is untouched, so the two pilot cells that edited protected files
+(`index/matchtree.go`, `index/eval.go`) would still fail on that check.

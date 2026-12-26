@@ -35,11 +35,16 @@ async function statusFor(mutate: (error: Error & Record<string, unknown>) => voi
   }
 }
 
-test("the files the behaviour belongs to all changed", () => {
-  for (const file of FILES) {
+// S16: equivalent subset solutions must pass. The behavioural tests below are the gate;
+// this only proves a real mutation reached an editable file (protected paths are
+// checked separately by the runner). No single file is required: the clamp can be
+// implemented in the handler or in the status helper.
+test("at least one editable file changed", () => {
+  const changed = FILES.filter((file) => {
     const committed = execFileSync("git", ["show", `HEAD:${file}`], { cwd: process.cwd(), encoding: "utf8" });
-    assert.notEqual(readFileSync(join(process.cwd(), file), "utf8"), committed, `${file} must be edited`);
-  }
+    return readFileSync(join(process.cwd(), file), "utf8") !== committed;
+  });
+  assert.ok(changed.length >= 1, `at least one of ${FILES.join(", ")} must be edited`);
 });
 
 test("statusCode above 599 falls back to 500", async () => {

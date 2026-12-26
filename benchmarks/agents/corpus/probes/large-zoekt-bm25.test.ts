@@ -72,11 +72,16 @@ func TestSearchBM25CountsRegexpTermsSeparately(t *testing.T) {
 }
 `;
 
-test("the files the behaviour belongs to all changed", () => {
-  for (const file of FILES) {
+// S16: equivalent subset solutions must pass. The behavioural test below is the gate;
+// this only proves a real mutation reached an editable file (protected paths are
+// checked separately by the runner). Requiring every reference file rejected
+// behaviourally-passing solutions in the bench-v3 pilot (0/6 verified).
+test("at least one editable file changed", () => {
+  const changed = FILES.filter((file) => {
     const committed = execFileSync("git", ["show", `HEAD:${file}`], { cwd: process.cwd(), encoding: "utf8" });
-    assert.notEqual(readFileSync(join(process.cwd(), file), "utf8"), committed, `${file} must be edited`);
-  }
+    return readFileSync(join(process.cwd(), file), "utf8") !== committed;
+  });
+  assert.ok(changed.length >= 1, `at least one of ${FILES.join(", ")} must be edited`);
 });
 
 test("regexp and short terms count separately under BM25", () => {

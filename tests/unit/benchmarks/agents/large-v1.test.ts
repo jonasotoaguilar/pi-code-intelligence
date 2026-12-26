@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -66,6 +66,36 @@ test("prompts leak no tool names, answer paths, or reference commits", () => {
     }
     assert.ok(!task.prompt.includes(task.change?.changeCommit ?? "∅"), `${task.id}: prompt must not contain the reference commit`);
     assert.ok(!task.prompt.includes(task.repo?.commit ?? "∅"), `${task.id}: prompt must not contain the pinned commit`);
+  }
+});
+
+test("probes accept equivalent subset solutions: at-least-one editable file, never all-files-changed (S16)", () => {
+  // Behavioural anchors that must survive any probe loosening: each probe must still
+  // assert the prompted behaviour, not merely that some file changed.
+  const BEHAVIOUR_ANCHORS: Record<string, readonly string[]> = {
+    "large-zoekt-fffd.test.ts": ["TestLargeV1ReplacementCharacter"],
+    "large-zoekt-bm25.test.ts": ["TestSearchBM25CountsRegexpTermsSeparately"],
+    "large-astgrep-outline.test.ts": ["extracts_decorated_javascript_signatures_from_declaration_lines", "extracts_decorated_typescript_signatures_from_declaration_lines"],
+    "large-astgrep-verify.test.ts": ["test_sg_test_rejects_paths_in_snapshot_ids", "test_sg_test_preserves_orphaned_snapshots"],
+    "large-fastify-query.test.ts": ["FST_ERR_ROUTE_MISSING_CONTENT_TYPE", "FST_ERR_CTP_EMPTY_JSON_BODY"],
+    "large-fastify-clamp.test.ts": ["statusCode above 599 falls back to 500"],
+  };
+  for (const task of LARGE_V1_TASKS) {
+    const source = readFileSync(join(PROBES_DIR, task.verifier.probe), "utf8");
+    assert.ok(!source.includes("all changed"), `${task.id}: probe must not require \"all files changed\"`);
+    assert.ok(!source.includes("assert.notEqual(readFileSync"), `${task.id}: probe must not require each reference file individually`);
+    assert.match(source, /at least one editable file changed/, `${task.id}: probe requires at least one editable file changed`);
+    assert.match(source, /changed\.length >= 1/, `${task.id}: the at-least-one check is a real length guard, not a label`);
+    for (const anchor of BEHAVIOUR_ANCHORS[task.verifier.probe] ?? []) {
+      assert.ok(source.includes(anchor), `${task.id}: probe still asserts behaviour via ${anchor}`);
+    }
+    assert.ok((BEHAVIOUR_ANCHORS[task.verifier.probe]?.length ?? 0) > 0, `${task.id}: behavioural anchor recorded for probe ${task.verifier.probe}`);
+    // At least two node tests per probe: the mutation gate plus behavioural assertion(s).
+    assert.ok((source.match(/\ntest\(/g) ?? []).length >= 2, `${task.id}: mutation gate did not replace the behavioural tests`);
+    // FILES must mirror the task's editable list so the gate cannot name a protected path.
+    for (const file of task.verifier.editable ?? []) {
+      assert.ok(source.includes(`"${file}"`), `${task.id}: probe FILES lists editable ${file}`);
+    }
   }
 });
 

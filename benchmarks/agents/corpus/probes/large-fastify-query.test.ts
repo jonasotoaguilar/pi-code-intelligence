@@ -18,7 +18,7 @@ const Fastify = requireFromRepo(process.cwd()) as () => {
 };
 const errors = requireFromRepo(join(process.cwd(), "lib/errors.js")) as Record<string, unknown>;
 
-const FILES = ["lib/errors.js", "lib/handle-request.js"];
+const FILES = ["lib/errors.js", "lib/handle-request.js", "types/errors.d.ts"];
 
 async function queryApp(): Promise<ReturnType<typeof Fastify>> {
   const app = Fastify();
@@ -32,11 +32,17 @@ async function queryApp(): Promise<ReturnType<typeof Fastify>> {
   return app;
 }
 
-test("the files the behaviour belongs to all changed", () => {
-  for (const file of FILES) {
+// S16: equivalent subset solutions must pass. The behavioural tests below are the gate
+// (they already require the registry entry gone and the empty body to reach the handler);
+// this only proves a real mutation reached an editable file (protected paths are checked
+// separately by the runner). FILES now mirrors the task's editable list incl. the type
+// surface; no single file is required beyond what those behavioural tests already demand.
+test("at least one editable file changed", () => {
+  const changed = FILES.filter((file) => {
     const committed = execFileSync("git", ["show", `HEAD:${file}`], { cwd: process.cwd(), encoding: "utf8" });
-    assert.notEqual(readFileSync(join(process.cwd(), file), "utf8"), committed, `${file} must be edited`);
-  }
+    return readFileSync(join(process.cwd(), file), "utf8") !== committed;
+  });
+  assert.ok(changed.length >= 1, `at least one of ${FILES.join(", ")} must be edited`);
 });
 
 test("the dedicated missing-content error is retired from the registry", () => {
