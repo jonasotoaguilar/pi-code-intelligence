@@ -308,6 +308,10 @@ const entryRead = ALL_TOOLS.find((tool) => tool && tool.name === "read");
 text("ALLREAD>>>" + (entryRead ? Object.keys(entryRead).sort().join(",") : "missing"));
 const entryEdit = ALL_TOOLS.find((tool) => tool && tool.name === "edit");
 text("ALLEDIT>>>" + (entryEdit ? Object.keys(entryEdit).sort().join(",") : "missing"));
+// Negative control for the exact key-list assertions below: a synthetic third key must NOT
+// satisfy them (the earlier startsWith form would have accepted it).
+const synthetic = { name: "x", description: "y", outputSchema: {} };
+text("ALLSYNTH>>>" + Object.keys(synthetic).sort().join(","));
 for (const name of ["search", "read", "edit"]) {
   const d = await describeTool(name);
   text("DESC" + name.toUpperCase() + ">>>" + typeof d + ">>>" + String(d).includes("codemode tool declaration:") + ">>>" + String(d).includes(name + "(args:"));
@@ -326,11 +330,15 @@ for (const name of ["search", "read", "edit"]) {
     assert.ok(sectionOf(result, "APISEARCH").startsWith("string>>>true>>>true"), `search discovery declaration shape: ${sectionOf(result, "APISEARCH")}`);
     assert.ok(sectionOf(result, "APIREAD").startsWith("string>>>true"), `read discovery declaration shape: ${sectionOf(result, "APIREAD")}`);
     assert.ok(sectionOf(result, "APIEDIT").startsWith("string>>>true"), `edit discovery declaration shape: ${sectionOf(result, "APIEDIT")}`);
-    // Prefix, not equality: enough script output makes the host split the result into paged
-    // text blocks, inserting its own marker after a section — layout is not pinned here.
-    assert.ok(sectionOf(result, "ALLSEARCH").startsWith("description,name"), "ALL_TOOLS entries carry only name and description to scripts");
-    assert.ok(sectionOf(result, "ALLREAD").startsWith("description,name"), "ALL_TOOLS read entry likewise");
-    assert.ok(sectionOf(result, "ALLEDIT").startsWith("description,name"), "ALL_TOOLS edit entry likewise");
+    // Exact first-logical-line equality: enough script output makes the host split result
+    // text into paged blocks, inserting its own marker on a following line — compare only
+    // the section's first line, exactly, so a third key (e.g. outputSchema) is rejected.
+    const firstLineOf = (marker: string): string => sectionOf(result, marker).split("\n")[0]?.trim() ?? "";
+    assert.equal(firstLineOf("ALLSEARCH"), "description,name", "ALL_TOOLS entries carry only name and description to scripts");
+    assert.equal(firstLineOf("ALLREAD"), "description,name", "ALL_TOOLS read entry likewise");
+    assert.equal(firstLineOf("ALLEDIT"), "description,name", "ALL_TOOLS edit entry likewise");
+    assert.equal(firstLineOf("ALLSYNTH"), "description,name,outputSchema", "negative control: the synthetic third key is present in its section");
+    assert.notEqual(firstLineOf("ALLSYNTH"), "description,name", "negative control: exact equality rejects the third key (startsWith would have accepted it)");
     for (const marker of ["DESCSEARCH", "DESCREAD", "DESCEDIT"]) {
       const name = marker.slice(4).toLowerCase();
       assert.ok(
