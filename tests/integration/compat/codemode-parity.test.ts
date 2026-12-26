@@ -197,6 +197,56 @@ function sectionOf(result: string, marker: string): string {
   return next === null ? body : body.slice(0, next.index);
 }
 
+/**
+ * G1 (context-engine roadmap T4, S2-S3): live-host `search` parity on the pinned 1.10.0 bundle.
+ *
+ * Pins CURRENT declaration behaviour (T4 runs before any outputSchema/schema change): in Code Mode a
+ * script receives the typed object ONLY from structural routes; native and option-backed text/path
+ * routes arrive as strings despite the declared ExploreResult type, a structural denial fulfills
+ * with its object, and unstructured failures reject. A structural fallback on the live host cannot
+ * be forced honestly from this fixture (the index builds in-session), so its known pre-fallback
+ * typed/text divergence (T2 audit) stays documented in the roadmap ledger, not asserted here.
+ */
+const SEARCH_SCRIPT = `
+const settled = await Promise.allSettled([
+  tools.search({ query: "who calls alphaSymbol?" }),
+  tools.search({ query: "who calls alphaSymbol?", scope: "../outside" }),
+  tools.search({ query: "\\"alphaSymbol\\"" }),
+  tools.search({ query: "src/**/*.ts" }),
+  tools.search({ query: "alphaSymbol", regex: true }),
+  tools.search({ query: "src/**/*.ts", output_mode: "count" }),
+  tools.search({ query: "alphaSymbol", regex: true, context: 1, output_mode: "count" }),
+  tools.search({ query: "[", regex: true }),
+]);
+settled.forEach((entry, index) => {
+  if (entry.status === "fulfilled") {
+    const v = entry.value;
+    const isObj = typeof v === "object" && v !== null;
+    text("CASE" + index + ">>>fulfilled>>>" + typeof v + ">>>" + (isObj ? String(v.outcome) : "-") + ">>>" + (isObj ? String("query" in v) + "," + String(Array.isArray(v.groups)) + "," + String(typeof v.coverage === "object" && v.coverage !== null) + "," + String("text" in v) : String(v).includes("alphaSymbol")));
+  } else {
+    text("CASE" + index + ">>>rejected>>>" + String(entry.reason).slice(0, 80));
+  }
+});
+`;
+
+const SEARCH_DIRECT: CompatProbePlan = {
+  steps: [
+    { calls: [{ tool: "search", args: { query: "who calls alphaSymbol?" }, callId: "structural" }] },
+    { calls: [{ tool: "search", args: { query: '"alphaSymbol"' }, callId: "native-text" }] },
+    { calls: [{ tool: "search", args: { query: "who calls alphaSymbol?", scope: "../outside" }, callId: "denied" }] },
+    {
+      calls: [
+        {
+          tool: "search",
+          args: { query: "alphaSymbol", regex: true, context: 1, output_mode: "count" },
+          callId: "validation",
+        },
+      ],
+    },
+  ],
+  finalText: "codemode search direct complete",
+};
+
 describe("in replacement mode a codemode script reaches the same replacements", () => {
   test("parallel same-file reads, a structural search, a multi-file edit and a failure all behave inside the script", async (t) => {
     const pi = requireHost(t);
@@ -346,5 +396,77 @@ for (const name of ["search", "read", "edit"]) {
         `describeTool(${name}) returns the fenced codemode declaration naming ${name}(args: ${sectionOf(result, marker)}`,
       );
     }
+  });
+
+  test("codemode search receives the current per-route types under Promise.allSettled (G1/T4)", async (t) => {
+    const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;
+    if (pinned === undefined) {
+      t.skip("the pinned Pi bundle cannot run: codemode search case skipped");
+      return;
+    }
+    const run = await runCase({
+      label: "codemode-search",
+      config: REPLACEMENTS,
+      plan: { steps: [{ calls: [{ tool: "codemode", args: { code: SEARCH_SCRIPT }, callId: "script" }] }], finalText: "codemode search complete" },
+      tools: "read,grep,edit,search,codemode",
+      binary: pinned,
+    });
+    assertStarted(run);
+    const result = text(resultOf(run, "probe-script"));
+    assert.match(result, /^Script completed/u, `the script did not complete: ${result}`);
+    const caseLine = (index: number): string => sectionOf(result, `CASE${index}`).split("\n")[0]?.trim() ?? "";
+    // Structural success: fulfilled object with outcome/query/groups/coverage.
+    assert.equal(caseLine(0), "fulfilled>>>object>>>found>>>true,true,true,false", `structural case: ${caseLine(0)}`);
+    // Structural denial: FULFILLS with the denied object; no rendered `text` field leaks into it.
+    assert.equal(caseLine(1), "fulfilled>>>object>>>denied>>>true,true,true,false", `denied case: ${caseLine(1)}`);
+    // Native text and path: strings (the current declaration overpromises an object here).
+    assert.ok(caseLine(2).startsWith("fulfilled>>>string>>>->>>true"), `native text case: ${caseLine(2)}`);
+    assert.ok(caseLine(3).startsWith("fulfilled>>>string>>>"), `native path case: ${caseLine(3)}`);
+    // Option-backed text (regex:true) and path (count): strings.
+    assert.ok(caseLine(4).startsWith("fulfilled>>>string>>>->>>true"), `regex text case: ${caseLine(4)}`);
+    assert.ok(caseLine(5).startsWith("fulfilled>>>string>>>"), `count path case: ${caseLine(5)}`);
+    // Unstructured validation and provider failures REJECT under allSettled, never fulfill.
+    assert.ok(caseLine(6).startsWith("rejected>>>"), `validation case: ${caseLine(6)}`);
+    assert.ok(caseLine(7).startsWith("rejected>>>"), `provider case: ${caseLine(7)}`);
+  });
+
+  test("direct search calls retain text/details and structured presence without schema rejection (G1/T4)", async (t) => {
+    const pinnedBundle = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+    const pinned = existsSync(pinnedBundle) ? await findPi(pinnedBundle) : undefined;
+    if (pinned === undefined) {
+      t.skip("the pinned Pi bundle cannot run: direct search case skipped");
+      return;
+    }
+    const run = await runCase({
+      label: "codemode-search-direct",
+      config: REPLACEMENTS,
+      plan: SEARCH_DIRECT,
+      tools: "read,grep,edit,search,codemode",
+      binary: pinned,
+    });
+    assertStarted(run);
+    const structural = resultOf(run, "probe-structural");
+    assert.equal(structural?.isError, false, `structural direct call errored: ${text(structural)}`);
+    assert.match(text(structural), /alphaSymbol/);
+    for (const key of ["coverage", "groups", "outcome", "query"]) {
+      assert.ok(structural?.structuredKeys?.includes(key), `structural structuredContent lacks ${key}: ${JSON.stringify(structural?.structuredKeys)}`);
+    }
+    assert.ok(structural?.detailsKeys?.includes("mode"), `structural details lack mode: ${JSON.stringify(structural?.detailsKeys)}`);
+
+    const nativeText = resultOf(run, "probe-native-text");
+    assert.equal(nativeText?.isError, false, `native text direct call errored: ${text(nativeText)}`);
+    assert.match(text(nativeText), /alphaSymbol/);
+    assert.equal(nativeText?.structuredKeys, undefined, "native text direct call must not fabricate structuredContent");
+    assert.ok(nativeText?.detailsKeys?.includes("mode"), `native text details lack mode: ${JSON.stringify(nativeText?.detailsKeys)}`);
+
+    const denied = resultOf(run, "probe-denied");
+    assert.equal(denied?.isError, true, "structural denial retains its error flag direct");
+    assert.match(text(denied), /denied/i);
+    assert.ok(denied?.structuredKeys?.includes("outcome"), `denied structuredContent lacks outcome: ${JSON.stringify(denied?.structuredKeys)}`);
+
+    const validation = resultOf(run, "probe-validation");
+    assert.equal(validation?.isError, true, "validation failure retains its error flag direct");
+    assert.equal(validation?.structuredKeys, undefined, "validation failure carries no structuredContent");
   });
 });
