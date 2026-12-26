@@ -9,7 +9,7 @@ import { DEFAULT_CONFIG, type Config, type ConfigDiagnostic, type ConfigLayerNam
 import type { CommandRunner, StructuralProvider, TextSearchProvider } from "../../contracts/ports.ts";
 import type { RequestContext } from "../../contracts/workspace.ts";
 import { EditStructuredResultSchema, ReadStructuredResultSchema } from "../../contracts/tools.ts";
-import { createCodeIntelligenceProvider } from "../providers/code-intelligence.ts";
+import { createCodeIntelligenceProvider, type CodeIntelligenceProvider } from "../providers/code-intelligence.ts";
 import { createCieIndexManager, type CieIndexManager } from "../code-intelligence/indexer.ts";
 import { createKnowledgeProvider } from "../providers/knowledge/index.ts";
 import { createRipgrepProvider } from "../providers/ripgrep.ts";
@@ -255,6 +255,18 @@ interface SessionState {
    * see `cieIndexManagerFor` for the provider-close/recreate rule.
    */
   cieIndexManager?: CieIndexManager;
+  /**
+   * This session's inner CIE provider (F01/T16), cached beside its manager:
+   * the provider owns the workspace entry cache, manager handles and comment
+   * cache, so recreating it per composition forced a full rescan per call and
+   * made the manager-held snapshot unreachable. The Context Engine wrapper is
+   * still composed fresh per call around this one inner instance. Rebuilt
+   * whenever the bound manager is replaced (an explicit provider `close()`
+   * with `closeIndexManager: true` closed it); `releaseSession` drops both.
+   */
+  cieProvider?: CodeIntelligenceProvider;
+  /** Manager `cieProvider` was built over; a mismatch forces a rebuild. */
+  cieProviderManager?: CieIndexManager;
   /** Slice 3 captured static/test evidence for the widened claim gate; created lazily, gate-on only. */
   capturedDiagnostics?: CapturedDiagnosticsStore;
   /**
@@ -548,18 +560,29 @@ export function structuralProviders(
   // the plan for each structural call from the call's role/profile/deadline and runs the
   // returned CIE evidence through the verification gate against current bytes. Supported
   // evidence is delegated byte-identical; contradicted evidence is downgraded honestly.
-  const composed = withContextEngineStructuralProvider(
-    createCodeIntelligenceProvider({
+  // F01: reuse one inner CIE provider (and its caches) per session manager
+  // instead of recreating it per composition; only the lightweight Context
+  // Engine wrapper below is per-call, so per-call callbacks still apply. A
+  // closed manager is replaced by `cieIndexManagerFor`, and the mismatch
+  // rebuilds the inner provider over the fresh manager.
+  const cieManager = cieIndexManagerFor(state);
+  if (state.cieProvider === undefined || state.cieProviderManager !== cieManager) {
+    state.cieProvider = createCodeIntelligenceProvider({
       // ADR-0018: the fielded lexical/comment prototype rides the same gate-off byte
       // parity as the provider default; only an explicit `true` reaches explanatory queries.
       fieldedLexical: state.config.features.fieldedLexical === true,
-      indexManager: cieIndexManagerFor(state),
+      indexManager: cieManager,
       // The composition seam's providers are normally discarded per call without `close()`,
       // so the session release below is the authoritative cleanup. An explicit provider
       // `close()` (the seam's only cleanup) closes the shared manager, and the next
-      // composition lazily recreates one over the persisted store (`cieIndexManagerFor`).
+      // composition lazily recreates one over the persisted store (`cieIndexManagerFor`)
+      // plus a fresh inner provider (manager mismatch above).
       closeIndexManager: true,
-    }),
+    });
+    state.cieProviderManager = cieManager;
+  }
+  const composed = withContextEngineStructuralProvider(
+    state.cieProvider,
     {
       verifySourceRangeFor: (ctx) => (req) =>
         verifySourceRange(ctx, {
@@ -827,6 +850,8 @@ async function releaseSession(box: SessionBox): Promise<void> {
     // A CIE store that cannot be closed is left to the OS; its facts are already committed.
   }
   box.state.cieIndexManager = undefined;
+  box.state.cieProvider = undefined;
+  box.state.cieProviderManager = undefined;
   try {
     box.state.store?.close();
   } catch {

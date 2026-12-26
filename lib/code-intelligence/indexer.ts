@@ -564,7 +564,10 @@ interface WorkspaceState {
   debounceTimer: ReturnType<typeof setTimeout> | null;
   watcher: FSWatcher | null;
   watcherError: string | null;
-  dirtyPaths: Set<string>;
+  /** Path → change generation at which it was last noted; pruned only when a scan that started at/after that generation publishes. */
+  dirtyPaths: Map<string, number>;
+  /** Monotonic counter bumped by every `notePathChanged` (F08 generation tracking). */
+  changeGeneration: number;
 }
 
 export class CieIndexManager {
@@ -865,7 +868,8 @@ export class CieIndexManager {
       debounceTimer: null,
       watcher: null,
       watcherError: null,
-      dirtyPaths: new Set(),
+      dirtyPaths: new Map(),
+      changeGeneration: 0,
     };
     this.#states.set(key, state);
     this.#byRoot.set(resolve(input.root), key);
@@ -894,9 +898,11 @@ export class CieIndexManager {
     if (state === null) return false;
     if (relativePath !== undefined && relativePath.length > 0) {
       if (!validateWorkspaceRelativePath(relativePath)) return false;
-      state.dirtyPaths.add(relativePath);
+      state.changeGeneration += 1;
+      state.dirtyPaths.set(relativePath, state.changeGeneration);
     } else {
-      state.dirtyPaths.add("*");
+      state.changeGeneration += 1;
+      state.dirtyPaths.set("*", state.changeGeneration);
     }
     this.#scheduleDebounced(state);
     return true;
@@ -1083,6 +1089,7 @@ export class CieIndexManager {
     const state = this.#resolve(workspace);
     if (state === null) return null;
     if (state.snapshot === null || state.queryWorkspace === null || state.manifestRevision === null) return null;
+    if (state.watcherError !== null) return null;
     if (state.freshness !== "fresh") return null;
     if (state.inFlight !== null || state.pendingRerun || state.debounceTimer !== null || state.dirtyPaths.size > 0) return null;
     if (this.#store === null) return null;
@@ -1226,18 +1233,24 @@ export class CieIndexManager {
         // Also match by store-relative form when the root spelling differs.
         const rel = String(filename).split(sep).join("/");
         const segments = rel.split("/");
-        if (segments.some((segment) => segment.startsWith("."))) return;
+        // F08: only `.git` internals are noise the snapshot always excludes.
+        // Other dot-prefixed segments (e.g. `.hidden-dir/`, `.config/`) are
+        // relevant paths on `includeHidden` workspaces and must reach the
+        // refresh, which applies snapshot policy itself.
+        if (segments.includes(".git")) return;
         this.notePathChanged(state.handle, rel);
       } else {
         this.notePathChanged(state.handle);
       }
     };
     let watcher: FSWatcher;
+    let recursiveUnavailable = false;
     try {
       watcher = watch(root, { recursive: true }, onEvent);
     } catch {
       try {
         watcher = watch(root, onEvent);
+        recursiveUnavailable = true;
       } catch (error) {
         state.watcherError = error instanceof Error ? error.message : String(error);
         return;
@@ -1249,7 +1262,12 @@ export class CieIndexManager {
       if (state.watcher === watcher) state.watcher = null;
     });
     state.watcher = watcher;
-    state.watcherError = null;
+    // F08: a non-recursive fallback can miss subdirectory changes, so it is
+    // never silently "watching": the degraded marker makes status report
+    // `cie-watcher-error:…`, the provider gate rescans per query, and
+    // `heldWorkspaceSnapshot` refuses reuse — bounded on-demand
+    // reconciliation instead of a periodic full scan.
+    state.watcherError = recursiveUnavailable ? "recursive-watch-unavailable" : null;
   }
 
   #refreshToGet(outcome: CieRefreshOutcome): CieGetSnapshotOutcome {
@@ -1301,6 +1319,14 @@ export class CieIndexManager {
     let result = await this.#refreshOnce(state, options);
     while (state.pendingRerun && !this.#closed) {
       state.pendingRerun = false;
+      // The rerun itself re-reads disk, superseding any debounced refresh
+      // scheduled for the same during-scan change (mirrors the explicit
+      // `refreshWorkspace` entry rule); changes noted during the rerun
+      // schedule a fresh timer of their own.
+      if (state.debounceTimer !== null) {
+        clearTimeout(state.debounceTimer);
+        state.debounceTimer = null;
+      }
       // A rerun requested during the first pass re-reads disk; facts parsed by
       // the first pass are reused, so this costs a snapshot load, not a re-parse.
       result = await this.#refreshOnce(state, options);
@@ -1352,6 +1378,9 @@ export class CieIndexManager {
     const aborted = (): boolean =>
       options.signal?.aborted === true || this.#abort.signal.aborted || this.#closed;
     const previousSnapshot = state.snapshot;
+    // F08: generation at scan start. Changes noted after this point carry a
+    // higher generation and survive publish-pruning below, forcing a rerun.
+    const generationAtScanStart = state.changeGeneration;
 
     if (aborted()) return { status: "cancelled", snapshot: previousSnapshot };
     if (timedOut()) return { status: "timeout", deadlineMs: options.deadlineMs as number, snapshot: previousSnapshot };
@@ -1524,7 +1553,14 @@ export class CieIndexManager {
       state.limits = [...limits];
       state.unresolved = [...unresolved];
       state.lastRefreshedAt = snapshot.loadedAt;
-      state.dirtyPaths.clear();
+      // F08: prune only changes noted at/before this scan started. A change
+      // received during the scan (higher generation) may not be reflected in
+      // the just-loaded snapshot, so it stays dirty and the refresh loop
+      // reruns instead of the change being silently dropped by `clear()`.
+      for (const [path, generation] of state.dirtyPaths) {
+        if (generation <= generationAtScanStart) state.dirtyPaths.delete(path);
+      }
+      if (state.dirtyPaths.size > 0) state.pendingRerun = true;
 
       if (this.#options.watch === true) this.#ensureWatching(state);
 
