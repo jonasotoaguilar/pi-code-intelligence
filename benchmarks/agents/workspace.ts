@@ -103,6 +103,45 @@ function commitDate(index: number): string {
   return new Date(Date.UTC(2026, 0, 1 + index, 12, 0, 0)).toISOString();
 }
 
+export interface CleanupWorktreeOptions {
+  readonly retries?: number;
+  readonly retryDelayMs?: number;
+  readonly removeSync?: (path: string) => void;
+  readonly sleepSync?: (ms: number) => void;
+  readonly log?: (message: string) => void;
+}
+
+const RETRYABLE_CLEANUP_CODES = new Set(["ENOTEMPTY", "EBUSY"]);
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Remove a temp worktree without ever killing a finished run: retry transient
+ * ENOTEMPTY/EBUSY (build artefacts still being written under e.g. `target/debug/deps`)
+ * with backoff, then log and continue — an uncleaned temp dir is litter, not a failure.
+ */
+export function cleanupWorktree(root: string, options: CleanupWorktreeOptions = {}): boolean {
+  const retries = options.retries ?? 3;
+  const baseDelayMs = options.retryDelayMs ?? 100;
+  const removeSync = options.removeSync ?? ((path: string): void => rmSync(path, { recursive: true, force: true }));
+  const sleepSync =
+    options.sleepSync ?? ((ms: number): void => { Atomics.wait(sleepBuffer, 0, 0, ms); });
+  const log = options.log ?? ((message: string): void => { console.error(message); });
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      removeSync(root);
+      return !existsSync(root);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== undefined && RETRYABLE_CLEANUP_CODES.has(code) && attempt < retries) {
+        sleepSync(baseDelayMs * 2 ** attempt);
+        continue;
+      }
+      log(`workspace cleanup: could not remove ${root} (${code ?? String(error)}); continuing with it left behind`);
+      return false;
+    }
+  }
+}
+
 export interface MaterializedFixture {
   readonly root: string;
   /** HEAD of the scripted history; identical for every materialization. */
@@ -162,7 +201,7 @@ export async function materializeRepository(repo: RepositorySource): Promise<Mat
         return;
       }
       cleaned = true;
-      rmSync(root, { recursive: true, force: true });
+      cleanupWorktree(root);
     },
   };
 }
@@ -263,7 +302,7 @@ export async function materializeFixture(): Promise<MaterializedFixture> {
       }
       cleaned = true;
       assertTempPath(root);
-      rmSync(root, { recursive: true, force: true });
+      cleanupWorktree(root);
     },
   };
 }
@@ -465,6 +504,6 @@ export async function prepareCodegraphIndex(
     }
     return { ms, ...diagnostics() };
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    cleanupWorktree(home);
   }
 }
