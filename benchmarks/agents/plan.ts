@@ -529,7 +529,18 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // §6 C1 arms in the stated order: A, S, SP, L0S, LD, LG, L1S, LP, LE, LN. These are
     // decisions, not tasks: no verifier, 1 repetition, first-batch stop (120 cells).
     arms: CHOICE_V1_ARM_IDS.map((id) => armById(id)),
-    selectableArms: CHOICE_V1_ARM_IDS.map((id) => armById(id)),
+    // GXP cycle 2 (S80): the first-decision arms are selectable here only, never default.
+    // GR1/GR2/GR5/GR3F/GR4F stay off this suite (their cycles are separate).
+    selectableArms: [
+      ...CHOICE_V1_ARM_IDS.map((id) => armById(id)),
+      armById("GR0"),
+      armById("GR3"),
+      armById("GR3N"),
+      armById("GR3E"),
+      armById("GR4"),
+      armById("GR4N"),
+      armById("GR4E"),
+    ],
     firstBatch: true,
   },
   "large-v1": {
