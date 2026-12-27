@@ -69,6 +69,10 @@ const NO_CHANGE_RESULT = /nothing was (changed|applied|scanned)|produced no chan
 interface UsageAccumulator {
   input: number;
   output: number;
+  /** Sum of strict `tokensIO` over complete requests only; read with the request counts. */
+  tokensIO: number;
+  tokensIoCompleteRequests: number;
+  tokensIoIncompleteRequests: number;
   cacheRead: number;
   cacheWrite: number;
   reasoning: number;
@@ -489,6 +493,97 @@ export function tokenSplitOfUsage(usage: TokenUsage | undefined, reported = true
   };
 }
 
+/** Provider usage as reported on the wire, before any zero-defaulting. */
+export interface Usage {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  totalTokens?: number;
+}
+
+/**
+ * GXP §8 primary per-request token metric: `input + output`, cache tokens excluded.
+ * Returns `null` when either field is missing, not a safe integer, or negative — unknown is
+ * never rebuilt from `totalTokens` and never defaulted to 0. Reasoning that is part of
+ * `output` is already inside the sum and is never added again.
+ */
+export function tokensIO(u: Usage): number | null {
+  const { input, output } = u;
+  if (input == null || output == null ||
+      !Number.isSafeInteger(input) || !Number.isSafeInteger(output) ||
+      input < 0 || output < 0) return null;
+  return input + output;
+}
+
+/** One cell's strict tokensIO coverage: the (possibly partial) sum plus completeness counts. */
+export interface TokensIoCoverage {
+  readonly tokensIO: number | null;
+  readonly tokensIoComplete: boolean;
+  readonly tokensIoCompleteRequests: number;
+  readonly tokensIoIncompleteRequests: number;
+}
+
+/**
+ * A cell's tokensIO coverage without inventing data. Cells recorded by `extractMetrics`
+ * carry the per-request counts. Legacy cells have none: the strict helper is applied to
+ * their reported usage (the report fallback, before any zero-default split), and
+ * completeness stays unverified (`false`, counts 0) because per-request coverage was
+ * never recorded for them. Unreported cells are unknown/null, never 0.
+ */
+export function tokensIoForCell(metrics: CellMetrics): TokensIoCoverage {
+  if (
+    metrics.tokensIO !== undefined ||
+    metrics.tokensIoCompleteRequests !== undefined ||
+    metrics.tokensIoIncompleteRequests !== undefined
+  ) {
+    return {
+      tokensIO: metrics.tokensIO ?? null,
+      tokensIoComplete: metrics.tokensIoComplete ?? false,
+      tokensIoCompleteRequests: metrics.tokensIoCompleteRequests ?? 0,
+      tokensIoIncompleteRequests: metrics.tokensIoIncompleteRequests ?? 0,
+    };
+  }
+  if (!hasReportedUsage(metrics)) {
+    return { tokensIO: null, tokensIoComplete: false, tokensIoCompleteRequests: 0, tokensIoIncompleteRequests: 0 };
+  }
+  return {
+    tokensIO: tokensIO(metrics.usage),
+    tokensIoComplete: false,
+    tokensIoCompleteRequests: 0,
+    tokensIoIncompleteRequests: 0,
+  };
+}
+
+/**
+ * Sum strict tokensIO over cells: a cell with unknown tokensIO contributes nothing (not 0),
+ * and the aggregate is complete only when every cell is complete. The sum is `null` when no
+ * cell has a known tokensIO.
+ */
+export function aggregateTokensIO(cells: readonly CellMetrics[]): TokensIoCoverage {
+  let tokensIOsum = 0;
+  let known = false;
+  let completeRequests = 0;
+  let incompleteRequests = 0;
+  let allComplete = cells.length > 0;
+  for (const metrics of cells) {
+    const coverage = tokensIoForCell(metrics);
+    if (coverage.tokensIO !== null) {
+      tokensIOsum += coverage.tokensIO;
+      known = true;
+    }
+    completeRequests += coverage.tokensIoCompleteRequests;
+    incompleteRequests += coverage.tokensIoIncompleteRequests;
+    if (!coverage.tokensIoComplete) allComplete = false;
+  }
+  return {
+    tokensIO: known ? tokensIOsum : null,
+    tokensIoComplete: known && allComplete,
+    tokensIoCompleteRequests: completeRequests,
+    tokensIoIncompleteRequests: incompleteRequests,
+  };
+}
+
 /** Whether a cell's metrics carry provider-reported usage (`usageSource` is the marker; legacy records without it count only when token fields are present). */
 export function hasReportedUsage(metrics: CellMetrics): boolean {
   const usage = metrics.usage as TokenUsage | undefined;
@@ -598,6 +693,15 @@ function accumulate(target: UsageAccumulator, usage: Record<string, unknown>): v
   const cacheRead = numberAt(usage["cacheRead"]);
   const cacheWrite = numberAt(usage["cacheWrite"]);
   const total = numberAt(usage["totalTokens"]);
+  // Strict tokensIO coverage first, before the historical zero-defaulting below: a request
+  // that reported no usable input/output pair is incomplete, never a silent 0.
+  const io = tokensIO({ input, output });
+  if (io !== null) {
+    target.tokensIO += io;
+    target.tokensIoCompleteRequests += 1;
+  } else {
+    target.tokensIoIncompleteRequests += 1;
+  }
   if (input === undefined && output === undefined && total === undefined) {
     return;
   }
@@ -724,6 +828,9 @@ export function extractMetrics(input: MetricInput): CellMetrics {
   const usage: UsageAccumulator = {
     input: 0,
     output: 0,
+    tokensIO: 0,
+    tokensIoCompleteRequests: 0,
+    tokensIoIncompleteRequests: 0,
     cacheRead: 0,
     cacheWrite: 0,
     reasoning: 0,
@@ -786,6 +893,12 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     possibleMutationCalls: 0,
   };
   let sawBashCall = false;
+  // Final-response dedup state (GXP §8): a duplicated `message_end` for a provider response
+  // already counted must not count twice. Responses carrying an id dedup by it for the whole
+  // cell; otherwise only an immediately repeated identical assistant message (no intervening
+  // record, e.g. the next `turn_start`) counts as a duplicate.
+  const seenFinalResponseIds = new Set<string>();
+  let lastAssistantSignature: string | undefined;
   const pendingMutations: Array<{
     readonly callId: string | undefined;
     readonly toolName: string;
@@ -797,6 +910,9 @@ export function extractMetrics(input: MetricInput): CellMetrics {
 
   for (const observed of input.records) {
     const record = observed.record;
+    if (record.type !== "message_end") {
+      lastAssistantSignature = undefined;
+    }
     switch (record.type) {
       case "turn_start":
         turns += 1;
@@ -1022,12 +1138,30 @@ export function extractMetrics(input: MetricInput): CellMetrics {
       case "message_end": {
         const message = objectAt(record["message"]);
         if (message !== undefined && stringAt(message["role"]) === "assistant") {
-          const reported = objectAt(message["usage"]);
-          if (reported !== undefined) {
-            accumulate(usage, reported);
-            const promptTokens = promptTokensOf(reported);
-            if (promptTokens !== undefined) {
-              promptTokenSizes.push(promptTokens);
+          const responseId = message["id"] ?? message["messageId"] ?? message["responseId"];
+          const signature =
+            typeof responseId === "string" || typeof responseId === "number"
+              ? `id:${responseId}`
+              : JSON.stringify(message);
+          const duplicate =
+            (typeof responseId === "string" || typeof responseId === "number"
+              ? seenFinalResponseIds.has(signature)
+              : signature === lastAssistantSignature);
+          if (!duplicate) {
+            if (typeof responseId === "string" || typeof responseId === "number") {
+              seenFinalResponseIds.add(signature);
+            }
+            lastAssistantSignature = signature;
+            const reported = objectAt(message["usage"]);
+            if (reported !== undefined) {
+              accumulate(usage, reported);
+              const promptTokens = promptTokensOf(reported);
+              if (promptTokens !== undefined) {
+                promptTokenSizes.push(promptTokens);
+              }
+            } else {
+              // An emitted request with no usage at all: incomplete for tokensIO, never 0.
+              usage.tokensIoIncompleteRequests += 1;
             }
           }
         }
@@ -1085,6 +1219,11 @@ export function extractMetrics(input: MetricInput): CellMetrics {
     },
     ...(sawBashCall ? { shellCommands } : {}),
     usage: totals,
+    tokensIO: usage.tokensIoCompleteRequests > 0 ? usage.tokensIO : null,
+    tokensIoComplete:
+      usage.tokensIoCompleteRequests > 0 && usage.tokensIoIncompleteRequests === 0,
+    tokensIoCompleteRequests: usage.tokensIoCompleteRequests,
+    tokensIoIncompleteRequests: usage.tokensIoIncompleteRequests,
     usageSource: usage.reported ? "message-usage" : "unreported",
     costSource,
     cacheHitRatio: cacheHitRatioFor(usage.input, usage.cacheRead, usage.cacheWrite),
@@ -1122,6 +1261,12 @@ export function withSessionStats(metrics: CellMetrics, stats: unknown): CellMetr
   const cacheWrite = numberAt(tokens["cacheWrite"]) ?? 0;
   return {
     ...metrics,
+    // Session totals are aggregates, not per-request usages: the strict helper still runs
+    // on them (null when a field is absent/unsafe), but per-request completeness is unknown.
+    tokensIO: tokensIO({ input: numberAt(tokens["input"]), output: numberAt(tokens["output"]) }),
+    tokensIoComplete: false,
+    tokensIoCompleteRequests: undefined,
+    tokensIoIncompleteRequests: undefined,
     usage: {
       input,
       output: numberAt(tokens["output"]) ?? 0,

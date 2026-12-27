@@ -754,6 +754,20 @@ export interface CellMetrics {
   readonly costSource: CostSource;
   /** `cacheRead / (input + cacheRead + cacheWrite)` as reported; undefined with no prompt tokens. */
   readonly cacheHitRatio: number | undefined;
+  /**
+   * Strict GXP §8 metric: sum of `tokensIO` (input + output, cache excluded) over the cell's
+   * complete per-request usages, computed before any zero-defaulting. `null` when no request
+   * reported both fields as safe non-negative integers — unknown, never 0. A partial sum is
+   * kept when some requests are incomplete (see `tokensIoComplete`). Absent on records that
+   * predate this instrumentation; the report fallback then derives it from `usage`.
+   */
+  readonly tokensIO?: number | null;
+  /** True only when at least one request was complete and none was incomplete. */
+  readonly tokensIoComplete?: boolean;
+  /** Requests whose usage reported both input and output as safe non-negative integers. */
+  readonly tokensIoCompleteRequests?: number;
+  /** Requests actually emitted whose usage was missing or invalid in input/output. */
+  readonly tokensIoIncompleteRequests?: number;
   // Optional instrumentation added for the T12/autotest-tdd suite; older records keep their shape.
   readonly testCommandsTotal?: number;
   readonly testCommandsFull?: number;
