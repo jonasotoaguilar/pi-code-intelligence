@@ -78,11 +78,11 @@ function propertyNames(tool: RegisteredTool): string[] {
 
 const NATIVE_FIELDS = ["pattern", "path", "glob", "ignoreCase", "literal", "context", "limit"];
 
-test("GXP_GREP_ARMS registers GR0/GR1 and the GR3/GR4 structural family, pending arms stay unregistered with reasons", () => {
-  assert.deepEqual(GXP_GREP_ARMS.map((arm) => arm.id), ["GR0", "GR1", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E", "GR3F", "GR4F"]);
+test("GXP_GREP_ARMS registers GR0/GR1/GR2 and the GR3/GR4 structural family plus GR5, pending arms stay unregistered with reasons", () => {
+  assert.deepEqual(GXP_GREP_ARMS.map((arm) => arm.id), ["GR0", "GR1", "GR2", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E", "GR5", "GR3F", "GR4F"]);
   assert.deepEqual(
     GXP_GREP_PENDING_ARMS.map((pending) => pending.id),
-    ["GR2", "GR5", "GN_G", "GN_S"],
+    ["GR2B", "GN_G", "GN_S"],
   );
   for (const pending of GXP_GREP_PENDING_ARMS) {
     assert.ok(pending.reason.length > 0, `${pending.id} pending reason`);
@@ -267,8 +267,10 @@ test("extension fails loudly on a missing or pending variant selection", () => {
   try {
     delete process.env[GREP_V1_ENV];
     assert.throws(() => grepV1Extension(pi as never), new RegExp(GREP_V1_ENV), "missing selection fails loudly");
-    process.env[GREP_V1_ENV] = "GR2";
-    assert.throws(() => grepV1Extension(pi as never), /GR2/, "pending variant fails loudly instead of approximating");
+    process.env[GREP_V1_ENV] = "GN_G";
+    assert.throws(() => grepV1Extension(pi as never), /GN_G/, "pending variant fails loudly instead of approximating");
+    process.env[GREP_V1_ENV] = "GR2B";
+    assert.throws(() => grepV1Extension(pi as never), /GR2B/, "GR2B lazy init is pending, not approximated");
   } finally {
     if (previous === undefined) delete process.env[GREP_V1_ENV];
     else process.env[GREP_V1_ENV] = previous;

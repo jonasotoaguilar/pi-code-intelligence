@@ -112,16 +112,19 @@ export type ArmId =
   | "SBSG"
   | "E0"
   // GXP v1 structural-grep arms (T32/T33): GR0 native wrapper, GR1 product enriched grep,
-  // GR3/GR4 structural mode/relations family (+field-isolation F forms).
-  // GR2, GR5 and the GN diagnostic stay unregistered until their behaviour exists.
+  // GR2 hot-index definition enrichment, GR3/GR4 structural mode/relations family
+  // (+field-isolation F forms), GR5 = GR3E + GR2 on textual calls.
+  // GR2B and the GN diagnostic stay unregistered until their behaviour exists.
   | "GR0"
   | "GR1"
+  | "GR2"
   | "GR3"
   | "GR3N"
   | "GR3E"
   | "GR4"
   | "GR4N"
   | "GR4E"
+  | "GR5"
   | "GR3F"
   | "GR4F";
 

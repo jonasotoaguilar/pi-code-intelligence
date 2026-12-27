@@ -23,8 +23,18 @@
  * with the call's cwd and returns that promise unwrapped: schema, metadata,
  * events, errors, abort and details are the host's own.
  *
- * Pending variants (GR2-GR5 and derivatives) are deliberately NOT implemented:
- * selecting one fails loudly rather than approximating its behaviour.
+ * GR2 (and GR5's textual path) enriches a successful native result with one
+ * definition location read from an ALREADY-AVAILABLE snapshot (section 6):
+ * the accessor is injected through `GrepV1Deps.hotSnapshot` (the warm
+ * condition: a snapshot prepared outside the call, e.g. backed by a CIE
+ * manager's `heldWorkspaceSnapshot`) and read under a 20 ms budget with real
+ * cancellation. With no accessor configured (the cold/natural condition) the
+ * enrichment records `no_snapshot` and performs no lookup, scan, refresh or
+ * DB open at all. GR2B (lazy initialisation after the first eligible request)
+ * is deliberately NOT implemented in this slice.
+ *
+ * Pending variants (GR2B and the GN name diagnostic) are deliberately NOT
+ * implemented: selecting one fails loudly rather than approximating it.
  */
 
 import { isAbsolute, relative, resolve as resolvePath } from "node:path";
@@ -61,8 +71,10 @@ import {
   formatPartialByteBudgetHeader,
   formatPartialLimitHeader,
   formatTestsCandidatesHeader,
+  formatDefinitionLine,
   formatUnknownHeader,
   grepErrorMessage,
+  isExactIdentifierPattern,
   modeGuide,
   neutralGuide,
   relationsGuide,
@@ -85,15 +97,14 @@ import {
 export const GREP_V1_ENV = "PI_GREP_V1_VARIANT";
 
 /** Variants this slice implements. */
-export const GREP_V1_IMPLEMENTED_ARMS = ["GR0", "GR1", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E", "GR3F", "GR4F"] as const;
+export const GREP_V1_IMPLEMENTED_ARMS = ["GR0", "GR1", "GR2", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E", "GR5", "GR3F", "GR4F"] as const;
 export type GrepV1ArmId = (typeof GREP_V1_IMPLEMENTED_ARMS)[number];
 
 /** Unimplemented GXP variants: listed so tests pin them unregistered, with reasons. */
 export const GXP_GREP_PENDING_ARMS: readonly { readonly id: string; readonly reason: string }[] = [
-  { id: "GR2", reason: "hot-index definition enrichment (20 ms/180 B, skip_unobservable) not implemented in this slice" },
-  { id: "GR5", reason: "GR3E plus GR2-on-textual interaction depends on GR2" },
-  { id: "GN_G", reason: "optional name diagnostic depends on GR3F" },
-  { id: "GN_S", reason: "optional name diagnostic depends on GR3F" },
+  { id: "GR2B", reason: "lazy initialisation once per workspace/revision after the first eligible request is evaluated only after GR2 warm/natural separation (spec section 6); not in this slice" },
+  { id: "GN_G", reason: "optional name diagnostic deferred: needs a host-request diff proving Pi changes no other instruction for the tool name (spec section 5)" },
+  { id: "GN_S", reason: "optional name diagnostic deferred: exposing the contract as `search` breaks the GR catalog invariant (exactly one grep, no search); needs its own catalog/host-request treatment (spec section 5)" },
 ];
 
 /** The native grep fields, in the installed host's declaration order. */
@@ -207,7 +218,7 @@ export const STRUCTURAL_MAX_VISIBLE_BYTES = 3200;
 export const STRUCTURAL_MAX_LOCATION_BYTES = 240;
 export const STRUCTURAL_DEFAULT_LIMIT = 12;
 
-type StructuralArmId = Extract<GrepV1ArmId, "GR3" | "GR3N" | "GR3E" | "GR4" | "GR4N" | "GR4E" | "GR3F" | "GR4F">;
+type StructuralArmId = Extract<GrepV1ArmId, "GR3" | "GR3N" | "GR3E" | "GR4" | "GR4N" | "GR4E" | "GR5" | "GR3F" | "GR4F">;
 
 interface StructuralProfile {
   readonly field: StructuralField;
@@ -223,6 +234,8 @@ const STRUCTURAL_PROFILES: Readonly<Record<StructuralArmId, StructuralProfile>> 
   GR4: { field: "relations", surface: GR4_SURFACE, guidelines: [], fieldDescription: RELATIONS_FIELD_DESCRIPTION },
   GR4N: { field: "relations", surface: GR4_SURFACE, guidelines: [neutralGuide], fieldDescription: RELATIONS_FIELD_DESCRIPTION },
   GR4E: { field: "relations", surface: GR4_SURFACE, guidelines: [relationsGuide], fieldDescription: RELATIONS_FIELD_DESCRIPTION },
+  // GR5 = GR3E's schema and guide; its textual path additionally gets GR2 enrichment.
+  GR5: { field: "mode", surface: GR3_SURFACE, guidelines: [modeGuide], fieldDescription: MODE_FIELD_DESCRIPTION },
   GR3F: { field: "mode", surface: GR3F_SURFACE, guidelines: [], fieldDescription: COMMON_F_FIELD_DESCRIPTION },
   GR4F: { field: "relations", surface: GR4F_SURFACE, guidelines: [], fieldDescription: COMMON_F_FIELD_DESCRIPTION },
 };
@@ -554,6 +567,159 @@ export function sectionsFromFacts(
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* GR2 hot-index definition enrichment (spec section 6; T32, S76).    */
+/* ------------------------------------------------------------------ */
+
+/** Extra time budget for reading an already-available snapshot (spec section 6). */
+export const GR2_ENRICHMENT_BUDGET_MS = 20;
+/** Maximum additional visible bytes, newline included (spec section 6). */
+export const GR2_MAX_ADDITIONAL_BYTES = 180;
+
+export type Gr2SkipReason =
+  | "no_hit"
+  | "unobservable"
+  | "not_identifier"
+  | "ignorecase"
+  | "no_snapshot"
+  | "stale"
+  | "ambiguous"
+  | "already_present"
+  | "timeout"
+  | "error"
+  | "budget_bytes";
+
+export interface Gr2Counters {
+  readonly attempts: number;
+  readonly activations: number;
+  /** Snapshot accessor invocations; stays 0 with no accessor (no scan/refresh/DB open). */
+  readonly snapshotLookups: number;
+  readonly skips: Readonly<Record<Gr2SkipReason, number>>;
+}
+
+/**
+ * How a GR2 snapshot is obtained, separated per spec section 6:
+ * `warm` — prepared outside the call and read through the injected accessor;
+ * `cold`/`natural` — nothing prepared, no accessor, so enrichment skips with
+ * `no_snapshot` and does no work. (GR2B lazy initialisation stays pending.)
+ */
+export type HotSnapshotRequest = {
+  readonly cwd: string;
+  readonly identifier: string;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly signal: AbortSignal;
+  readonly ctx: unknown;
+};
+
+export type HotSnapshotResult =
+  | { readonly status: "available"; readonly definitions: readonly SymbolLocation[]; readonly freshness?: string }
+  | { readonly status: "none" }
+  | { readonly status: "stale" };
+
+/** Read-only accessor over an already-available snapshot; must honour `signal`. */
+export type HotSnapshotAccessor = (request: HotSnapshotRequest) => Promise<HotSnapshotResult> | HotSnapshotResult;
+
+export interface MemoryHotSnapshot extends HotSnapshotAccessor {
+  /** Number of times the accessor was invoked (test seam counter). */
+  readonly calls: number;
+}
+
+/** In-memory warm snapshot for tests: definitions prepared outside the call. */
+export function createMemoryHotSnapshot(
+  definitions: readonly SymbolLocation[],
+  options: { readonly freshness?: string } = {},
+): MemoryHotSnapshot & ((request: HotSnapshotRequest) => Promise<HotSnapshotResult>) {
+  let calls = 0;
+  const accessor = (async (): Promise<HotSnapshotResult> => {
+    calls += 1;
+    return {
+      status: "available",
+      definitions,
+      ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
+    };
+  }) as unknown as MemoryHotSnapshot & ((request: HotSnapshotRequest) => Promise<HotSnapshotResult>);
+  Object.defineProperty(accessor, "calls", { get: () => calls });
+  return accessor;
+}
+
+function emptyGr2Skips(): Record<Gr2SkipReason, number> {
+  return {
+    no_hit: 0, unobservable: 0, not_identifier: 0, ignorecase: 0, no_snapshot: 0,
+    stale: 0, ambiguous: 0, already_present: 0, timeout: 0, error: 0, budget_bytes: 0,
+  };
+}
+
+interface ParsedNativeHits {
+  readonly path: string;
+  readonly line: number;
+}
+
+/**
+ * Prove a non-truncated verifiable hit from the native result without parsing
+ * ambiguous text: the pinned host emits `path:line: content` lines at
+ * context=0 and signals truncation only via `details.matchLimitReached`.
+ * Anything else (grouped context output, multiple text blocks, unparseable
+ * lines, a truncation signal) is `unobservable` — a counter, never text.
+ */
+function parseNativeHits(result: unknown):
+  | { readonly kind: "hits"; readonly text: string; readonly hits: readonly ParsedNativeHits[] }
+  | { readonly kind: "no_hit" }
+  | { readonly kind: "unobservable" } {
+  const content = (result as { content?: unknown })?.content;
+  if (!Array.isArray(content)) return { kind: "unobservable" };
+  const texts = content.filter((b) => (b as { type?: unknown })?.type === "text");
+  if (texts.length !== 1 || typeof (texts[0] as { text?: unknown }).text !== "string") return { kind: "unobservable" };
+  const text = (texts[0] as { text: string }).text;
+  const details = (result as { details?: Record<string, unknown> | null })?.details;
+  if (details !== null && typeof details === "object" && details["matchLimitReached"] !== undefined) {
+    return { kind: "unobservable" };
+  }
+  if (text === "No matches found") return { kind: "no_hit" };
+  if (text.length === 0) return { kind: "unobservable" };
+  const hits: ParsedNativeHits[] = [];
+  for (const line of text.split("\n")) {
+    if (line.length === 0) continue;
+    const match = /^(.+?):(\d+):/.exec(line);
+    if (match === null) return { kind: "unobservable" };
+    hits.push({ path: match[1] as string, line: Number(match[2]) });
+  }
+  if (hits.length === 0) return { kind: "unobservable" };
+  return { kind: "hits", text, hits };
+}
+
+function globMatches(pattern: string, relativePath: string): boolean {
+  const toRegExp = (p: string): RegExp => {
+    let source = "^";
+    for (let i = 0; i < p.length; i += 1) {
+      const ch = p[i] as string;
+      if (ch === "*") {
+        if (p[i + 1] === "*") {
+          if (p[i + 2] === "/") { source += "(?:.*/)?"; i += 2; } else { source += ".*"; i += 1; }
+        } else source += "[^/]*";
+      } else if (ch === "?") source += "[^/]";
+      else source += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+    return new RegExp(`${source}$`);
+  };
+  if (toRegExp(pattern).test(relativePath)) return true;
+  // A slash-free glob matches the basename at any depth (ripgrep semantics).
+  if (!pattern.includes("/")) return toRegExp(pattern).test(relativePath.slice(relativePath.lastIndexOf("/") + 1));
+  return false;
+}
+
+/** Apply the call's original path/glob filters to one definition location. */
+function passesOriginalFilters(location: SymbolLocation, params: Record<string, unknown>, cwd: string): boolean {
+  if (typeof params.path === "string" && params.path.length > 0) {
+    const root = isAbsolute(params.path) ? resolvePath(params.path) : resolvePath(cwd, params.path);
+    const asRelative = relative(root, resolvePath(cwd, location.relativePath));
+    if (asRelative.startsWith("..") || isAbsolute(asRelative)) return false;
+  }
+  if (typeof params.glob === "string" && params.glob.length > 0) {
+    if (!globMatches(params.glob, location.relativePath)) return false;
+  }
+  return true;
+}
+
 export interface GrepV1ToolHandle {
   readonly variant: GrepV1ArmId;
   readonly tool: ToolDefinition;
@@ -561,6 +727,8 @@ export interface GrepV1ToolHandle {
   delegations(): number;
   /** Structural resolutions performed by this instance (GR3/GR4: zero native delegations on that path). */
   structuralResolutions(): number;
+  /** GR2 enrichment counters (test-visible; GR0/GR1/GR3/GR4 report zeros). */
+  gr2Counters(): Gr2Counters;
 }
 
 export interface GrepV1Deps {
@@ -574,6 +742,12 @@ export interface GrepV1Deps {
   readonly retrieveDeps?: ExploreRetrievalDeps | (() => ExploreRetrievalDeps);
   /** Symbol-service seam for renderer tests; defaults to the real shared service. */
   readonly retrieveFacts?: (input: SymbolServiceInput, deps: ExploreRetrievalDeps) => Promise<SymbolFacts>;
+  /**
+   * GR2 warm-snapshot accessor: reads a snapshot prepared outside the call
+   * (e.g. backed by a CIE manager's `heldWorkspaceSnapshot`). Absent means
+   * the cold/natural condition: GR2 skips with `no_snapshot` and does no work.
+   */
+  readonly hotSnapshot?: HotSnapshotAccessor;
 }
 
 /** Bench composition for GR1's product factory (documented SI/L1S-style confound). */
@@ -596,6 +770,91 @@ export function createGrepV1ToolHandle(variant: GrepV1ArmId, deps: GrepV1Deps = 
 
   let delegations = 0;
   let structuralResolutions = 0;
+  const gr2 = { attempts: 0, activations: 0, snapshotLookups: 0, skips: emptyGr2Skips() };
+  const gr2Snapshot = (): Gr2Counters => ({
+    attempts: gr2.attempts,
+    activations: gr2.activations,
+    snapshotLookups: gr2.snapshotLookups,
+    skips: { ...gr2.skips },
+  });
+  const skipGr2 = (reason: Gr2SkipReason): void => { gr2.skips[reason] += 1; };
+
+  /**
+   * GR2 enrichment (spec section 6): after a successful native result, read
+   * an already-available snapshot under the 20 ms budget and append at most
+   * one `Definition:` line. Every non-activation is exactly one skip reason
+   * and returns the original result unchanged (no visible skippedNote).
+   */
+  const enrichWithGr2 = async (
+    result: unknown,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    ctx: unknown,
+  ): Promise<unknown> => {
+    gr2.attempts += 1;
+    const pattern = params.pattern;
+    if (params.ignoreCase === true) { skipGr2("ignorecase"); return result; }
+    if (!(params.literal === true || isExactIdentifierPattern(pattern))) { skipGr2("not_identifier"); return result; }
+    const contextLines = typeof params.context === "number" ? params.context : 0;
+    if (contextLines !== 0) { skipGr2("unobservable"); return result; }
+    const parsed = parseNativeHits(result);
+    if (parsed.kind === "no_hit") { skipGr2("no_hit"); return result; }
+    if (parsed.kind === "unobservable") { skipGr2("unobservable"); return result; }
+    const accessor = deps.hotSnapshot;
+    if (accessor === undefined) { skipGr2("no_snapshot"); return result; }
+    const cwd = cwdOf(ctx) ?? process.cwd();
+    const controller = new AbortController();
+    const onCallerAbort = (): void => controller.abort();
+    if (signal?.aborted === true) controller.abort();
+    else signal?.addEventListener("abort", onCallerAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), GR2_ENRICHMENT_BUDGET_MS);
+    let snapshot: HotSnapshotResult;
+    try {
+      gr2.snapshotLookups += 1;
+      snapshot = await Promise.race([
+        Promise.resolve().then(() => accessor({ cwd, identifier: pattern as string, params, signal: controller.signal, ctx })),
+        new Promise<never>((_resolvePromise, rejectPromise) => {
+          controller.signal.addEventListener("abort", () => rejectPromise(new Error("gr2 snapshot budget aborted")), { once: true });
+        }),
+      ]);
+    } catch {
+      skipGr2(controller.signal.aborted ? "timeout" : "error");
+      return result;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onCallerAbort);
+    }
+    if (snapshot.status === "none") { skipGr2("no_snapshot"); return result; }
+    if (snapshot.status === "stale" || snapshot.freshness === "stale") { skipGr2("stale"); return result; }
+    const seen = new Set<string>();
+    const definitions: SymbolLocation[] = [];
+    for (const location of snapshot.definitions) {
+      const key = `${location.relativePath}:${String(location.startLine)}-${String(location.endLine)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      definitions.push(location);
+    }
+    if (definitions.some((location) => location.freshness !== "current")) { skipGr2("stale"); return result; }
+    const eligible = definitions.filter(
+      (location) => location.confidence === "verified" && passesOriginalFilters(location, params, cwd),
+    );
+    if (eligible.length !== 1) { skipGr2("ambiguous"); return result; }
+    const definition = eligible[0] as SymbolLocation;
+    const alreadyPresent =
+      parsed.hits.some((hit) => hit.path === definition.relativePath && hit.line === definition.startLine) ||
+      parsed.text.includes(`${definition.relativePath}:${String(definition.startLine)}:`) ||
+      parsed.text.includes(`${definition.relativePath}:${String(definition.startLine)}-`);
+    if (alreadyPresent) { skipGr2("already_present"); return result; }
+    const line = `\n${formatDefinitionLine(definition.relativePath, definition.startLine, definition.endLine)}`;
+    if (utf8Bytes(line) > GR2_MAX_ADDITIONAL_BYTES) { skipGr2("budget_bytes"); return result; }
+    gr2.activations += 1;
+    const content = (result as { content: Array<{ type: string; text: string }> }).content;
+    const textBlock = content.find((block) => block.type === "text") as { type: string; text: string };
+    return {
+      ...(result as Record<string, unknown>),
+      content: content.map((block) => (block === textBlock ? { ...block, text: `${block.text}${line}` } : block)),
+    };
+  };
 
   if (isStructuralArm(variant)) {
     const profile = STRUCTURAL_PROFILES[variant];
@@ -623,7 +882,10 @@ export function createGrepV1ToolHandle(variant: GrepV1ArmId, deps: GrepV1Deps = 
           const native = createNative(cwdOf(ctx) ?? process.cwd());
           assertNativeGrepShape(native);
           const { [profile.field]: _stripped, ...nativeParams } = input;
-          return native.execute(toolCallId, nativeParams as never, signal, onUpdate, ctx);
+          const nativeResult = await native.execute(toolCallId, nativeParams as never, signal, onUpdate, ctx);
+          // GR5 only: textual calls additionally get GR2 enrichment; structural calls never do.
+          if (variant === "GR5") return enrichWithGr2(nativeResult, nativeParams, signal, ctx);
+          return nativeResult;
         }
         const validation = validateStructuralOptions(input, profile.field, {
           unsupportedFilter: typeof input.glob === "string" && input.glob.length > 0,
@@ -717,7 +979,7 @@ export function createGrepV1ToolHandle(variant: GrepV1ArmId, deps: GrepV1Deps = 
         }
       },
     } as ToolDefinition;
-    return { variant, tool, delegations: () => delegations, structuralResolutions: () => structuralResolutions };
+    return { variant, tool, delegations: () => delegations, structuralResolutions: () => structuralResolutions, gr2Counters: gr2Snapshot };
   }
 
   if (variant === "GR1") {
@@ -734,7 +996,27 @@ export function createGrepV1ToolHandle(variant: GrepV1ArmId, deps: GrepV1Deps = 
       } as ToolDefinition,
       delegations: () => delegations,
       structuralResolutions: () => structuralResolutions,
+      gr2Counters: gr2Snapshot,
     };
+  }
+
+  if (variant === "GR2") {
+    // GR2: native grep (GR0 surface, byte-identical) plus optional hot-index
+    // definition enrichment after a successful native result. Exactly one
+    // native delegation per call; the snapshot is only ever read through
+    // the injected accessor (warm), never started/scanned/opened here.
+    const base = createNative(process.cwd());
+    const tool: ToolDefinition = {
+      ...base,
+      execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+        delegations += 1;
+        const native = createNative(cwdOf(ctx) ?? process.cwd());
+        assertNativeGrepShape(native);
+        const result = await native.execute(toolCallId, params, signal, onUpdate, ctx);
+        return enrichWithGr2(result, params as unknown as Record<string, unknown>, signal, ctx) as never;
+      },
+    } as ToolDefinition;
+    return { variant, tool, delegations: () => delegations, structuralResolutions: () => structuralResolutions, gr2Counters: gr2Snapshot };
   }
 
   // GR0: exact wrapper. Metadata/schema are the native definition's own (spread
@@ -750,7 +1032,7 @@ export function createGrepV1ToolHandle(variant: GrepV1ArmId, deps: GrepV1Deps = 
       return native.execute(toolCallId, params, signal, onUpdate, ctx);
     },
   } as ToolDefinition;
-  return { variant, tool, delegations: () => delegations, structuralResolutions: () => structuralResolutions };
+  return { variant, tool, delegations: () => delegations, structuralResolutions: () => structuralResolutions, gr2Counters: gr2Snapshot };
 }
 
 /** Structural result: visible text plus separate structured details (counts/status, no location payload). */

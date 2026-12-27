@@ -1098,7 +1098,7 @@ export const CONTEXT_GATE_MATRIX_ARMS: readonly ArmDefinition[] = [
 
 /** How an arm deviates from shipped defaults, for the run manifest. */
 export function armDeviationNote(arm: ArmDefinition): string {
-  if (arm.id === "GR0" || arm.id === "GR1" || arm.id === "GR3" || arm.id === "GR3N" || arm.id === "GR3E" || arm.id === "GR4" || arm.id === "GR4N" || arm.id === "GR4E" || arm.id === "GR3F" || arm.id === "GR4F") {
+  if (arm.id === "GR0" || arm.id === "GR1" || arm.id === "GR2" || arm.id === "GR3" || arm.id === "GR3N" || arm.id === "GR3E" || arm.id === "GR4" || arm.id === "GR4N" || arm.id === "GR4E" || arm.id === "GR5" || arm.id === "GR3F" || arm.id === "GR4F") {
     return "GXP v1 isolated GR layer (grep the only replacement; search/rewrite/explore/augmentation/recall/outputShaping/contextReuse/searchOperations/structuredToolOutputs off) with only benchmarks/agents/extensions/grep-v1.ts loaded; the product package extension is not loaded, so its own grep registration cannot fire and the bench extension is the single grep owner";
   }
   if (arm.id === PRODUCT_SEARCH_HIDDEN.id) {
@@ -1415,7 +1415,7 @@ export const DISCOVERY_V1_ARMS: readonly ArmDefinition[] = [
  * ONLY the bench grep-v1 extension (no package extension), so the product's own grep
  * registration is suppressed through the isolated layer (`GR_ISOLATED_LAYER`):
  * search/rewrite/explore/etc. off, grep the single replacement, and the bench
- * extension registers exactly one `grep`. GR2, GR5 and the GN name diagnostic stay
+ * extension registers exactly one `grep`. GR2B and the GN name diagnostic stay
  * unregistered (see `GXP_GREP_PENDING_ARMS` in the extension) until their behaviour exists.
  */
 function grepV1Arm(id: ArmDefinition["id"], label: string, summary: string): ArmDefinition {
@@ -1442,6 +1442,12 @@ const GXP_GR1: ArmDefinition = grepV1Arm(
   "GR1",
   "gxp-gr1-enriched-grep",
   "The current product enriched grep only (GR_ISOLATED_LAYER, composed through createGrepReplacementTool by the bench extension, guides and skippedNote intact); GR0 measures the package it adds.",
+);
+
+const GXP_GR2: ArmDefinition = grepV1Arm(
+  "GR2",
+  "gxp-gr2-hot-index-definition",
+  "GR0 plus one optional Definition location from an already-available snapshot (20 ms/180-byte budget, skip counters; no snapshot starts, scans or DB opens) (GR_ISOLATED_LAYER).",
 );
 
 const GXP_GR3: ArmDefinition = grepV1Arm(
@@ -1474,6 +1480,11 @@ const GXP_GR4E: ArmDefinition = grepV1Arm(
   "gxp-gr4e-relations-example",
   "GR4 with relationsGuide as the only guideline.",
 );
+const GXP_GR5: ArmDefinition = grepV1Arm(
+  "GR5",
+  "gxp-gr5-mode-plus-definition",
+  "GR3E (mode field + modeGuide) with GR2 definition enrichment on textual calls only; structural calls resolve via CIE as GR3E (GR_ISOLATED_LAYER).",
+);
 const GXP_GR3F: ArmDefinition = grepV1Arm(
   "GR3F",
   "gxp-gr3f-mode-field-isolation",
@@ -1486,7 +1497,7 @@ const GXP_GR4F: ArmDefinition = grepV1Arm(
 );
 
 /** The implemented GXP v1 grep arms, selectable only; never a default plan or `ARMS`. */
-export const GXP_GREP_ARMS: readonly ArmDefinition[] = [GXP_GR0, GXP_GR1, GXP_GR3, GXP_GR3N, GXP_GR3E, GXP_GR4, GXP_GR4N, GXP_GR4E, GXP_GR3F, GXP_GR4F];
+export const GXP_GREP_ARMS: readonly ArmDefinition[] = [GXP_GR0, GXP_GR1, GXP_GR2, GXP_GR3, GXP_GR3N, GXP_GR3E, GXP_GR4, GXP_GR4N, GXP_GR4E, GXP_GR5, GXP_GR3F, GXP_GR4F];
 
 /**
  * Bench-only typed-search-operations arm (roadmap T5): stock S surface plus only
@@ -1631,7 +1642,7 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // GR0/GR1: the isolated GR0-GR5 layer, verbatim (GXP section 3). The arms load no
   // package extension, so this layer is the effective declared configuration: grep is
   // the only replacement and search/rewrite/explore stay off. Only these arms write it.
-  if (arm.id === "GR0" || arm.id === "GR1" || arm.id === "GR3" || arm.id === "GR3N" || arm.id === "GR3E" || arm.id === "GR4" || arm.id === "GR4N" || arm.id === "GR4E" || arm.id === "GR3F" || arm.id === "GR4F") {
+  if (arm.id === "GR0" || arm.id === "GR1" || arm.id === "GR2" || arm.id === "GR3" || arm.id === "GR3N" || arm.id === "GR3E" || arm.id === "GR4" || arm.id === "GR4N" || arm.id === "GR4E" || arm.id === "GR5" || arm.id === "GR3F" || arm.id === "GR4F") {
     return {
       integration: { mode: GR_ISOLATED_LAYER.integration.mode, replaceTools: [...GR_ISOLATED_LAYER.integration.replaceTools], hideTools: [...GR_ISOLATED_LAYER.integration.hideTools] },
       providers: { structural: GR_ISOLATED_LAYER.providers.structural, textual: GR_ISOLATED_LAYER.providers.textual },
