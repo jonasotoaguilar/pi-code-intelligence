@@ -19,13 +19,12 @@ test("the large-v1 suite is registered with A and S by default and L1S/LPR selec
   assert.equal(SUITES["large-v1"].name, "large-v1");
   assert.equal(SUITES["large-v1"].tasks, LARGE_V1_TASKS, "the registry holds the corpus itself");
   assert.deepEqual(SUITES["large-v1"].arms.map((a) => a.id), ["A", "S"], "defaults: bare Pi against the shipped surface");
-  assert.deepEqual(
-    (SUITES["large-v1"].selectableArms ?? []).map((a) => a.id),
-    ["L1S", "LPR"],
-    "discovery arms are selectable without changing the default plan",
-  );
+  const selectable = (SUITES["large-v1"].selectableArms ?? []).map((a) => a.id);
+  assert.deepEqual(selectable.slice(0, 2), ["L1S", "LPR"], "discovery arms are selectable without changing the default plan");
+  assert.ok(selectable.includes("GR3") && selectable.includes("GR4"), "the GXP grep arms are selectable on large-v1");
+  assert.equal(selectable.includes("S"), false, "selectable arms never duplicate a default arm");
   const plan = buildPlan({ tasks: LARGE_V1_TASKS, arms: [...SUITES["large-v1"].arms, ...(SUITES["large-v1"].selectableArms ?? [])], model: MODEL, suite: "large-v1", repetitions: 1 });
-  assert.equal(plan.cells.length, 24, "6 tasks x 4 arms = 24 cells at one repetition");
+  assert.equal(plan.cells.length, LARGE_V1_TASKS.length * (2 + selectable.length), "one cell per task, arm and repetition");
   const defaults = buildPlan({ tasks: SUITES["large-v1"].tasks, arms: SUITES["large-v1"].arms, model: MODEL, suite: "large-v1" });
   assert.equal(defaults.cells.length, 12, "the default A/S plan is unchanged at 6 x 2");
 });
