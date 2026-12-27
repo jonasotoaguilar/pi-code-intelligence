@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 
 import type { ConfigLayer } from "../../contracts/config.ts";
 import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
+import { GREP_V1_ENV } from "./extensions/grep-v1.ts";
 import { WORKFLOW_ENV } from "./extensions/workflow-playbook.ts";
+import { GR_ISOLATED_LAYER } from "./variants/grep-v1.ts";
 import { DISCOVERY_V1_CARRIER_TOOL, DISCOVERY_V1_ENV } from "./extensions/discovery-v1.ts";
 import { TOOL_OWNER_RECORDER } from "./ownership.ts";
 import type { ArmDefinition, ArmFeatures, ArmId, ContextGateKey } from "./types.ts";
@@ -75,6 +77,7 @@ const CODEMODE_GUIDANCE_EXTENSION = "benchmarks/agents/extensions/codemode-guida
 const DISCOVERY_V1_EXTENSION = "benchmarks/agents/extensions/discovery-v1.ts";
 const L1S_SEARCH_EXTENSION = "benchmarks/agents/extensions/l1s-search.ts";
 const LR_RENDERER_EXTENSION = "benchmarks/agents/extensions/lr-renderer.ts";
+const GREP_V1_EXTENSION = "benchmarks/agents/extensions/grep-v1.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -1095,6 +1098,9 @@ export const CONTEXT_GATE_MATRIX_ARMS: readonly ArmDefinition[] = [
 
 /** How an arm deviates from shipped defaults, for the run manifest. */
 export function armDeviationNote(arm: ArmDefinition): string {
+  if (arm.id === "GR0" || arm.id === "GR1") {
+    return "GXP v1 isolated GR layer (grep the only replacement; search/rewrite/explore/augmentation/recall/outputShaping/contextReuse/searchOperations/structuredToolOutputs off) with only benchmarks/agents/extensions/grep-v1.ts loaded; the product package extension is not loaded, so its own grep registration cannot fire and the bench extension is the single grep owner";
+  }
   if (arm.id === PRODUCT_SEARCH_HIDDEN.id) {
     return "HEAD shipped defaults (stock S) plus integration.hideTools [grep, find, ls] on through the global integration layer; hideTools [] (SH absent) is the byte-identical native control";
   }
@@ -1399,6 +1405,48 @@ export const DISCOVERY_V1_ARMS: readonly ArmDefinition[] = [
   DISCOVERY_E0,
 ];
 
+/* -------------------------------------------------------------------------- */
+/* GXP v1 structural-grep arms (T32, S73/S75/S76 first slice): GR0/GR1 only   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * GR0/GR1: the GXP v1 grep arms. Separate list, never in `ARMS` or a default plan,
+ * selectable on `workflow`/`tooling`/`arch`/`hard`/`repos`/`large-v1`. The arms load
+ * ONLY the bench grep-v1 extension (no package extension), so the product's own grep
+ * registration is suppressed through the isolated layer (`GR_ISOLATED_LAYER`):
+ * search/rewrite/explore/etc. off, grep the single replacement, and the bench
+ * extension registers exactly one `grep`. GR2-GR5 and derivatives stay unregistered
+ * (see `GXP_GREP_PENDING_ARMS` in the extension) until their behaviour exists.
+ */
+function grepV1Arm(id: "GR0" | "GR1", label: string, summary: string): ArmDefinition {
+  return {
+    id,
+    label,
+    summary,
+    features: { explore: false, recall: false, outputShaping: false },
+    extensions: [GREP_V1_EXTENSION],
+    tools: [...NATIVE_TOOLS],
+    backendTools: [],
+    integration: { mode: "replacement", replaceTools: ["grep"] },
+    cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED, [GREP_V1_ENV]: id },
+  };
+}
+
+const GXP_GR0: ArmDefinition = grepV1Arm(
+  "GR0",
+  "gxp-gr0-native-grep-wrapper",
+  "Exact wrapper over native grep (GR_ISOLATED_LAYER, one bench-registered grep, no package extension): schema/metadata/result/errors identical to A, measuring infrastructure cost.",
+);
+
+const GXP_GR1: ArmDefinition = grepV1Arm(
+  "GR1",
+  "gxp-gr1-enriched-grep",
+  "The current product enriched grep only (GR_ISOLATED_LAYER, composed through createGrepReplacementTool by the bench extension, guides and skippedNote intact); GR0 measures the package it adds.",
+);
+
+/** The implemented GXP v1 grep arms, selectable only; never a default plan or `ARMS`. */
+export const GXP_GREP_ARMS: readonly ArmDefinition[] = [GXP_GR0, GXP_GR1];
+
 /**
  * Bench-only typed-search-operations arm (roadmap T5): stock S surface plus only
  * `features.searchOperations` on, through the same context-gate layer as the gate matrix.
@@ -1524,6 +1572,7 @@ export function armById(id: ArmId): ArmDefinition {
     ...SURFACE_VARIANT_ARMS,
     ...REPLACEMENT_ABLATION_ARMS,
     ...DISCOVERY_V1_ARMS,
+    ...GXP_GREP_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     VANILLA_CODEMODE,
@@ -1538,6 +1587,16 @@ export function armById(id: ArmId): ArmDefinition {
 
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
+  // GR0/GR1: the isolated GR0-GR5 layer, verbatim (GXP section 3). The arms load no
+  // package extension, so this layer is the effective declared configuration: grep is
+  // the only replacement and search/rewrite/explore stay off. Only these arms write it.
+  if (arm.id === "GR0" || arm.id === "GR1") {
+    return {
+      integration: { mode: GR_ISOLATED_LAYER.integration.mode, replaceTools: [...GR_ISOLATED_LAYER.integration.replaceTools], hideTools: [...GR_ISOLATED_LAYER.integration.hideTools] },
+      providers: { structural: GR_ISOLATED_LAYER.providers.structural, textual: GR_ISOLATED_LAYER.providers.textual },
+      features: { ...GR_ISOLATED_LAYER.features },
+    };
+  }
   // SI suppresses the package's production search registration so its bench extension can own
   // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
   if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };

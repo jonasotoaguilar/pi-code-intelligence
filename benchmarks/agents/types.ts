@@ -110,7 +110,11 @@ export type ArmId =
   | "DE"
   | "SEDG"
   | "SBSG"
-  | "E0";
+  | "E0"
+  // GXP v1 structural-grep arms (T32): GR0 exact native wrapper, GR1 product enriched grep.
+  // GR2-GR5 and derivatives stay unregistered until their behaviour exists (see GXP_GREP_PENDING_ARMS).
+  | "GR0"
+  | "GR1";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
