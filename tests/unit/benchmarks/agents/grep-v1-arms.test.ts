@@ -78,11 +78,11 @@ function propertyNames(tool: RegisteredTool): string[] {
 
 const NATIVE_FIELDS = ["pattern", "path", "glob", "ignoreCase", "literal", "context", "limit"];
 
-test("GXP_GREP_ARMS registers GR0 and GR1 only, pending arms stay unregistered with reasons", () => {
-  assert.deepEqual(GXP_GREP_ARMS.map((arm) => arm.id), ["GR0", "GR1"]);
+test("GXP_GREP_ARMS registers GR0/GR1 and the GR3/GR4 structural family, pending arms stay unregistered with reasons", () => {
+  assert.deepEqual(GXP_GREP_ARMS.map((arm) => arm.id), ["GR0", "GR1", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E", "GR3F", "GR4F"]);
   assert.deepEqual(
     GXP_GREP_PENDING_ARMS.map((pending) => pending.id),
-    ["GR2", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E", "GR5", "GR3F", "GR4F", "GN_G", "GN_S"],
+    ["GR2", "GR5", "GN_G", "GN_S"],
   );
   for (const pending of GXP_GREP_PENDING_ARMS) {
     assert.ok(pending.reason.length > 0, `${pending.id} pending reason`);
@@ -114,7 +114,7 @@ test("GR arms are selectable on workflow/tooling/arch/hard/repos/large-v1 and in
   }
 });
 
-test("effective config layer of GR0/GR1 equals the GR_ISOLATED_LAYER literal and resolves cleanly", () => {
+test("effective config layer of every implemented GR arm equals the GR_ISOLATED_LAYER literal and resolves cleanly", () => {
   for (const arm of GXP_GREP_ARMS) {
     const layer = featureLayerForArm(arm);
     assert.deepEqual(JSON.parse(JSON.stringify(layer)), JSON.parse(JSON.stringify(GR_ISOLATED_LAYER)), `${arm.id} layer`);
@@ -153,7 +153,7 @@ test("effective catalog order equals A_CATALOG_ORDER with find and ls present, e
   );
 });
 
-test("extension registers exactly one grep and no search/rewrite for GR0 and GR1", () => {
+test("extension registers exactly one grep and no search/rewrite for every implemented GR arm", () => {
   for (const arm of GXP_GREP_ARMS) {
     const tools = loadExtension(arm);
     assert.equal(tools.length, 1, `${arm.id} registers exactly one tool`);
