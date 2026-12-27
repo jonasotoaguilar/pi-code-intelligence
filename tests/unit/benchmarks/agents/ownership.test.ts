@@ -19,6 +19,7 @@ import {
  */
 
 const PACKAGE_EXTENSION = "/repo/extensions/index.ts";
+const BENCH_GREP_EXTENSION = "/repo/benchmarks/agents/extensions/grep-v1.ts";
 
 function record(tools: readonly unknown[]): unknown {
   return { version: TOOL_OWNER_RECORD_VERSION, tools };
@@ -106,6 +107,56 @@ test("an arm that claims replacements fails for every claimed name it did not ge
   assert.equal(missing.failures.length, 4);
   assert.match(missing.failures[0] ?? "", /no ownership record decided it/);
   assert.match(missing.failures[0] ?? "", /no record was written/);
+});
+
+test("a GR arm whose single grep is owned by its declared bench extension is the replacement", () => {
+  for (const id of ["GR0", "GR3", "GR4"] as const) {
+    const arm = armById(id);
+    const assessed = assessOwnership(arm, record([{ name: "grep", path: BENCH_GREP_EXTENSION }]), PACKAGE_EXTENSION);
+    assert.equal(assessed.ownership.grep, "replacement", `${id}: bench grep-v1 owner accepted`);
+    assert.deepEqual(assessed.failures, [], `${id}: no ownership failure`);
+  }
+});
+
+test("a GR arm still fails when grep is owned by an unrelated path, and bench ownership does not leak to other arms", () => {
+  const unrelated = assessOwnership(
+    armById("GR3"),
+    record([{ name: "grep", path: "/elsewhere/ext.ts" }]),
+    PACKAGE_EXTENSION,
+  );
+  assert.equal(unrelated.ownership.grep, "unknown");
+  assert.equal(unrelated.failures.length, 1);
+  assert.match(unrelated.failures[0] ?? "", /\/elsewhere\/ext\.ts/);
+
+  // Arm R claims every replacement through the package extension and declares no bench grep
+  // extension, so the bench path must not become a replacement owner for it.
+  const otherArm = assessOwnership(
+    armById("R"),
+    record([
+      { name: "read", path: PACKAGE_EXTENSION },
+      { name: "grep", path: BENCH_GREP_EXTENSION },
+      { name: "edit", path: PACKAGE_EXTENSION },
+      { name: "bash", path: PACKAGE_EXTENSION },
+    ]),
+    PACKAGE_EXTENSION,
+  );
+  assert.equal(otherArm.ownership.grep, "unknown");
+  assert.equal(otherArm.failures.length, 1);
+  assert.match(otherArm.failures[0] ?? "", /arm R claims to replace grep/);
+});
+
+test("a second grep registration still fails, even when one owner is the declared bench extension", () => {
+  const assessed = assessOwnership(
+    armById("GR0"),
+    record([
+      { name: "grep", path: BENCH_GREP_EXTENSION },
+      { name: "grep", path: PACKAGE_EXTENSION },
+    ]),
+    PACKAGE_EXTENSION,
+  );
+  assert.equal(assessed.ownership.grep, "unknown", "two registrations decide no single owner");
+  assert.equal(assessed.failures.length, 1);
+  assert.match(assessed.failures[0] ?? "", /arm GR0 claims to replace grep/);
 });
 
 test("an arm that claims nothing never fails, and reports what it observed", () => {

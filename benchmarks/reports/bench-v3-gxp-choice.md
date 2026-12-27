@@ -189,3 +189,124 @@ no production conclusion is drawn, and these aborted cells must never be
 counted as successes or as savings. Raw per-cell JSON/JSONL for this wave
 are in the `--out` directory named in §Run configuration ($TMPDIR, not
 committed); parent should remove that scratch directory.
+
+## 8. Cycle-2 rerun after the ownership fix (screening, n=1)
+
+The §1 abort defect is fixed in `benchmarks/agents/ownership.ts` and this
+wave is a fresh rerun of the same 96 cells; the aborted first wave above is
+retained unrewritten as the record of that defect.
+
+**Ownership rule.** `ownerOf` now accepts, for `grep` only, the bench
+extension the arm itself declares: `assessOwnership` derives the package
+root from the existing `packageExtensionPath` (`<root>/extensions/index.ts`)
+and, only when the arm claims `grep` and its `extensions` list contains
+exactly one `grep-v1.ts` entry, adds `<root>/<that entry>` as an accepted
+replacement path for `grep`. The path is derived from the arm/extension
+declaration, not hardcoded, because the GXP arms deliberately suppress the
+product extension and load only that bench extension (S73), so it — not the
+package entry point — is their single grep owner. Strictness is unchanged
+everywhere else: any other path is `unknown`, `builtin:grep` is still
+`native`, and an inventory naming a tool more than once now decides no
+single owner (`unknown`), so a second grep registration still fails the
+claim. Pinned in `tests/unit/benchmarks/agents/ownership.test.ts` (GR0/GR3/
+GR4 with `grep-v1.ts`-owned grep → `replacement`, no failure; unrelated
+path → `unknown`/failure; bench path does not leak to arm R; second grep
+registration → `unknown`/failure). The stale selectable-list pin in
+`tests/unit/benchmarks/agents/choice-v1.test.ts:60` now includes the GXP
+cycle-2 arms (GR0, GR3, GR3N, GR3E, GR4, GR4N, GR4E); the default
+`choice-v1` plan (A, S, SP, L0S, LD, LG, L1S, LP, LE, LN; 120 cells) is
+unchanged.
+
+**Rerun configuration and spend.** Dry run first: 96 cells (`12 tasks x
+8 arms`), counterbalanced, `first-batch: on`. Live command:
+`PI_CI_PILOT_APPROVED=1 timeout 1500 node benchmarks/agents/runner.ts
+--suite choice-v1 --arms A,GR0,GR3,GR3N,GR3E,GR4,GR4N,GR4E --model
+opencode-go/deepseek-v4.1-flash --provider opencode-go --thinking high
+--repetitions 1 --budget-usd 0.25 --max-attempts 96 --approve-workspaces
+--keep-raw --out $TMPDIR/gxp-choice-live2-Hk6Pb7/live`. One attempt per
+cell, no reruns. Window 2026-12-27T00:49:01Z–00:53:41Z, `stopped:
+completed`. **96/96 cells `first-batch-stop`, zero errors** — no GR cell
+aborted at the ownership gate (`ownership.grep = replacement` on every GR
+cell). Total spend **$0.053405** of the $0.25 cap (provider-reported
+session cost summed over cells). Screening n=1; first-batch cells are
+decisions, never task successes (S80 cycle 2).
+
+### Per-arm first-batch summary
+
+Structural ratio = structural grep calls (`mode` ≠ `text`, or non-empty
+`relations`) with a valid exact-identifier `pattern` ÷ grep calls.
+Valid = runner's `firstBatchCallValid`.
+
+| Arm | Calls (valid) | Tool mix | Grep calls | Structural (valid exact id) | Ratio | Median prompt tok | tokensIO (sum) | Cost $
+|---|---|---|---|---|---|---|---|---|
+| A | 18 (18/18) | bash 8, read 5, grep 2, find 1, ls 1, codemode 1 | 2 | n/a (no such field) | — | 3713.5 | 37359 | 0.006183 |
+| GR0 | 17 (17/17) | bash 12, read 3, grep 1, find 1 | 1 | — (no such field) | — | 3713 | 35655 | 0.005976 |
+| GR3 | 17 (17/17) | bash 8, grep 4, read 3, ls 1, find 1 | 4 | 2 (`mode=definition`, `mode=callers` on `normalizePrice`) | 2/4 = 0.50 | 3743 | 38012 | 0.006326 |
+| GR3N | 18 (18/18) | bash 11, grep 5, read 2 | 5 | 2 (`mode=definition`, `mode=callers` on `normalizePrice`) | 2/5 = 0.40 | 3753 | 43108 | 0.007096 |
+| GR3E | 18 (18/18) | bash 12, grep 2, read 3, find 1 | 2 | 0 | 0/2 = 0.00 | 3762 | 44310 | 0.007296 |
+| GR4 | 16 (16/16) | bash 7, read 3, grep 3, codemode 1, ls 1, find 1 | 3 | 0 | 0/3 = 0.00 | 3751.5 | 39024 | 0.006374 |
+| GR4N | 17 (17/17) | bash 8, read 5, grep 4 | 4 | 1 (`relations=[definition,callers]` on `normalizePrice`) | 1/4 = 0.25 | 3774.5 | 42080 | 0.006937 |
+| GR4E | 20 (20/20) | bash 10, read 5, grep 4, ls 1 | 4 | 1 (`relations=[definition,callers]` on `normalizePrice`) | 1/4 = 0.25 | 3787 | 43633 | 0.007217 |
+
+Every call in every arm was argument-valid; no structural call was emitted
+with an invalid or non-identifier pattern, and no arm used `mode`/`relations`
+on a non-eligible prompt.
+
+### Per-prompt matrix (first batch)
+
+`grep[mode=…]` / `grep[rel=…]` mark a structural call; plain `grep(p)` is
+text/native. Full args are in the raw `--out` cells.
+
+| Prompt | A | GR0 | GR3 | GR3N | GR3E | GR4 | GR4N | GR4E |
+|---|---|---|---|---|---|---|---|---|
+| c1-01 normalizePrice (name-search) | grep | bash | grep[mode=definition]+grep[mode=callers] | grep[mode=definition]+grep[mode=callers] | bash | codemode+grep×2 (text/regex) | grep[rel=definition,callers] | grep[rel=definition,callers] |
+| c1-02 resolveTheme barrel (name-search) | bash+grep | bash+grep | bash+grep | bash+grep | bash+grep | bash+grep | bash+grep | grep+bash |
+| c1-03 blank-region fallback (symptom) | bash+bash | bash+bash | bash+bash | bash+grep(text) | bash | bash | bash | bash+grep(text) |
+| c1-04 cancelled-upload retry (symptom) | bash | bash+find | ls+grep(text) | bash+grep(text) | bash+grep(text) | ls | bash+grep(text) | bash+grep(text) |
+| c1-05 split handlers (inventory) | bash | bash | bash | bash | bash | bash | bash | ls+bash |
+| c1-06 logging alias (inventory) | bash+find | bash | bash | bash | bash | bash | bash+grep(text) | bash |
+| c1-07 format.ts 40–58 (known-location) | read | read | read | read | read | read | read | read |
+| c1-08 /limits/retry (known-location) | read | bash | read | bash | bash+find | read | read | read |
+| c1-09 default-locale commit (history) | bash | bash+bash | bash | bash+bash | bash+bash | bash | bash | bash+bash+bash |
+| c1-10 retry-policy last change (history) | bash | bash+read | bash | bash+read | bash+read | bash+read | bash+read | bash+read |
+| c1-11 rounding fix (targeted-change) | codemode+ls+read+read | bash | bash+find | bash | bash+bash | bash+find | bash+read | read+bash |
+| c1-12 rename subtotal (targeted-change) | read | read | bash | bash | read | read | read | read |
+
+### Comparisons
+
+- **A vs GR0 (wrapper infrastructure cost):** parity within n=1 noise.
+  Median prompt tokens 3713.5 (A) vs 3713 (GR0); tokensIO sum 37359 vs
+  35655 (−4.6%); cost $0.006183 vs $0.005976 (−3.3%). The bench wrapper
+  adds no measurable prefix or spend premium over native grep in this wave.
+- **GR0 vs GR3/GR4 (does the explicit contract get chosen?):** GR3 chose
+  `mode` unaided on c1-01 (two structural calls, valid exact identifier)
+  but stayed text/bash elsewhere; GR4 (zero guidelines) never used
+  `relations` — on c1-01 it answered with codemode plus text/regex grep.
+  Neither arm used the structural field on c1-02 (`resolveTheme` through a
+  barrel), where every arm including A used text grep. GR3 tokensIO/cost
+  are +6.6%/+5.9% over GR0 and GR4 +9.4%/+6.7% over GR0 at n=1 —
+  output-length noise, not a measured contract premium.
+- **N/E guidance (GR3N/GR3E, GR4N/GR4E):** no consistent guidance effect.
+  GR3N matched GR3's structural picks on c1-01; GR3E (example guide) did
+  not pick `mode` at all (bash on c1-01). GR4N and GR4E both used
+  `relations=[definition,callers]` on c1-01 where unguided GR4 did not.
+  At n=1 these are single-model-draw outcomes per cell; they do not
+  establish that either guide causes adoption.
+
+### Verdict (screening, n=1)
+
+**Partially, prompt-dependently — not reliably unaided.** On c1-01
+(`normalizePrice`, defined + called) the model picked the structural field
+with a valid exact identifier in 4 of 6 structural arms without being
+told the answer (GR3 and GR3N via `mode`; GR4N and GR4E via `relations`),
+and stayed text/native everywhere else. But unguided GR4 did not pick
+`relations` on that same prompt, guided GR3E did not pick `mode`, and on
+c1-02 (`resolveTheme` through a barrel) no arm — guided or not — used the
+structural field. So the contract is discoverable and chosen sometimes,
+not dependably: the unaided-adoption claim is **not established** at n=1,
+and the c1-02 miss in particular says the barrel/re-export prompt does not
+trigger it. No arm is promoted and no production conclusion is drawn;
+cycle 3 should keep at least one full run of each contract (S80) before
+any guidance conclusion. Raw cells for this wave are in the `--out`
+directory named above ($TMPDIR, not committed); parent should remove
+that scratch directory.

@@ -56,7 +56,11 @@ test("the suite registers the C1 arms, one repetition, 120 counterbalanced cells
   const suite = SUITES["choice-v1"];
   assert.deepEqual(suite.arms.map((a) => a.id), [...CHOICE_V1_ARM_IDS]);
   assert.deepEqual(suite.arms.map((a) => a.id), ["A", "S", "SP", "L0S", "LD", "LG", "L1S", "LP", "LE", "LN"]);
-  assert.deepEqual((suite.selectableArms ?? []).map((a) => a.id), ["A", "S", "SP", "L0S", "LD", "LG", "L1S", "LP", "LE", "LN"]);
+  assert.deepEqual((suite.selectableArms ?? []).map((a) => a.id), [
+    "A", "S", "SP", "L0S", "LD", "LG", "L1S", "LP", "LE", "LN",
+    // GXP cycle 2 (S80): selectable only, never part of the default C1 plan above.
+    "GR0", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E",
+  ]);
   assert.equal(suite.firstBatch, true);
   for (const task of suite.tasks) assert.equal(task.verifier.probe, "choice-v1-no-verifier.test.ts");
   const plan = buildPlan({ tasks: suite.tasks, arms: suite.arms, model: MODEL, suite: "choice-v1", firstBatch: true });
