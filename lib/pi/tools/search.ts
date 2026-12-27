@@ -52,7 +52,6 @@ import {
 import { resolveIntent } from "../../intelligence/intent/resolve.ts";
 import {
   CALLERS_QUERY,
-  EVIDENCE_INTENTS,
   FLOW_QUERY,
   IMPACT_QUERY,
   RELATED_QUERY,
@@ -61,6 +60,7 @@ import {
 } from "../../intelligence/intent/requested.ts";
 import { asksForTests, estimateRenderedTokens, mergeBudgets } from "../../intelligence/retrieval/budgets.ts";
 import { formatExploreResult, renderItemLines } from "../../intelligence/retrieval/render.ts";
+import { planSymbolQuery, retrieveSymbolFacts, type SymbolEngineRelation } from "../../intelligence/retrieval/symbol-service.ts";
 import { retrieveExploration } from "../../intelligence/retrieval/retrieve.ts";
 import { resolveReadablePath } from "../../workspace/scope.ts";
 import { validatedToolList } from "../host/capabilities.ts";
@@ -1814,7 +1814,7 @@ export function createSearchTool(
     signal: AbortSignal | undefined,
     ctx: unknown,
     intents: readonly EvidenceIntent[],
-    runOpts?: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean },
+    runOpts?: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean; readonly symbolName?: string; readonly symbolRelations?: readonly SymbolEngineRelation[] },
     shared?: SharedSearchContext,
   ): Promise<SearchOutcome> {
     // F15: capture the generations this operation started in, before any await below;
@@ -2604,21 +2604,37 @@ export function createSearchTool(
       ...(deps.now === undefined ? {} : { now: deps.now }),
     };
     try {
-      const result = await retrieveExploration(
-        {
-          query: structuralQueryFor(mode, params.query),
-          ...(scopePath === undefined ? {} : { scope: scopePath }),
-          ...(content === undefined ? {} : { content }),
-          // Requested evidence is detected from the raw query, so the precedence-winning
-          // route's transformed query cannot lose the other explicit asks.
-          ...(intents.length > 1 ? { requestedEvidence: intents } : {}),
-          // Dual-purpose context: on a structural route it expands non-primary excerpts;
-          // omitted/0 passes nothing, so the shipped shaping is unchanged.
-          ...(params.context === undefined || params.context === 0 ? {} : { context: params.context }),
-          ctx: requestContext,
-        },
-        retrieveDeps,
-      );
+      // T32: a typed symbol lane delegates to the shared symbol service (same authorization
+      // snapshot, scope, signal/deadline and session/worktree in `requestContext`); the
+      // service returns the engine result itself, so pricing/rendering/delivery below are
+      // byte-identical. Query-first structural routes keep the shipped call.
+      const result = runOpts?.symbolName !== undefined
+        ? (await retrieveSymbolFacts(
+            {
+              identifier: runOpts.symbolName,
+              relations: runOpts.symbolRelations,
+              ...(scopePath === undefined ? {} : { scope: scopePath }),
+              ...(content === undefined ? {} : { content }),
+              ...(params.context === undefined || params.context === 0 ? {} : { contextLines: params.context }),
+              ctx: requestContext,
+            },
+            retrieveDeps,
+          )).engineResult
+        : await retrieveExploration(
+            {
+              query: structuralQueryFor(mode, params.query),
+              ...(scopePath === undefined ? {} : { scope: scopePath }),
+              ...(content === undefined ? {} : { content }),
+              // Requested evidence is detected from the raw query, so the precedence-winning
+              // route's transformed query cannot lose the other explicit asks.
+              ...(intents.length > 1 ? { requestedEvidence: intents } : {}),
+              // Dual-purpose context: on a structural route it expands non-primary excerpts;
+              // omitted/0 passes nothing, so the shipped shaping is unchanged.
+              ...(params.context === undefined || params.context === 0 ? {} : { context: params.context }),
+              ctx: requestContext,
+            },
+            retrieveDeps,
+          );
 
       if (result.outcome === "denied") {
         const priced = priceStructuralResponse(`${header}\n`, result, budgets.maxModelTokens);
@@ -2857,7 +2873,7 @@ export function createSearchTool(
       let params: SearchInput;
       let mode: ConcreteSearchMode;
       let intents: readonly EvidenceIntent[] = [];
-      let runOpts: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean } | undefined;
+      let runOpts: { readonly directoryListing?: boolean; readonly suppressStructuralFallback?: boolean; readonly symbolName?: string; readonly symbolRelations?: readonly SymbolEngineRelation[] } | undefined;
       if (laneType === "text") {
         mode = "text";
         params = { query: laneItem["pattern"] as string, ...shared, ...pick(["regex", "ignoreCase", "context", "limit", "offset", "output_mode", "include", "exclude"] as const) } as SearchInput;
@@ -2870,17 +2886,20 @@ export function createSearchTool(
         runOpts = { directoryListing: true };
       } else {
         const relations = ((laneItem["relations"] as string[] | undefined) ?? []) as SearchSymbolRelation[];
-        intents = EVIDENCE_INTENTS.filter((candidate) => relations.includes(candidate as SearchSymbolRelation)) as EvidenceIntent[];
-        mode = relations.includes("tests") ? "tests" : relations.includes("callers") ? "callers" : relations.includes("impact") ? "impact" : relations.includes("related") ? "related" : "symbol";
+        const name = laneItem["name"] as string;
+        // T32: the shared symbol service owns the relation→route translation (mode, intents,
+        // query phrasing) once; this lane only forwards name + relations (see `run`).
+        const plan = planSymbolQuery(name, relations);
+        intents = plan.intents as EvidenceIntent[];
+        mode = plan.mode;
         // A tests relation must carry the same tests-demand semantics as the query-first
         // "which tests cover X?" question: a bare-name query is a structural definition
         // lookup, so the pipeline skips textual search once the definition answers and
         // the only reachable test evidence is the test file's import line. Phrasing the
         // ask (as callers/impact already do via `structuralQueryFor`) reaches the calls
         // inside test blocks; multiple relations still travel as `intents` above.
-        const name = laneItem["name"] as string;
-        params = { query: relations.includes("tests") ? `which tests cover ${name}?` : name, ...shared } as SearchInput;
-        runOpts = { suppressStructuralFallback: true };
+        params = { query: relations.includes("tests") ? plan.query : name, ...shared } as SearchInput;
+        runOpts = { suppressStructuralFallback: true, symbolName: name, symbolRelations: plan.engineRelations };
       }
       return { params, mode, intents, ...(runOpts === undefined ? {} : { runOpts }) };
     };
