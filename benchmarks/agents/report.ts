@@ -4,6 +4,7 @@ import {
   type AutoTestAggregate,
   type TestCommandAggregate,
 } from "./aggregates.ts";
+import { aggregateTokenSplit, aggregateTokensIO, tokenSplitForCell, tokensIoForCell } from "./metrics.ts";
 import { DEFAULT_RUN_SEED } from "./types.ts";
 import type { ArmId, CellOutcome, CellResult, TaskFront, TaskTier } from "./types.ts";
 
@@ -50,6 +51,26 @@ export interface PassStats {
   readonly wallTimeMs: Distribution;
 }
 
+/**
+ * Pass-cell distributions of the derived token split (see `TokenSplit`): headline
+ * `input + output` (`input` is uncached input; `reasoning` is inside `output`, never added
+ * again), cache tokens separate, hit ratio per cell. Each distribution is null when no pass
+ * cell reported usage — unknown is never 0. Sibling of `passStats`, whose `tokens.total`
+ * keeps its legacy meaning.
+ */
+export interface TokenSplitDistributions {
+  readonly inputOutputTokens: Distribution | null;
+  /**
+   * Strict GXP §8 metric (input + output per complete request, cache excluded), sibling of
+   * `inputOutputTokens`: that legacy field zero-defaults reported usage, this one never
+   * rebuilds input from total and is null/partial per the cell's completeness counts.
+   */
+  readonly tokensIO: Distribution | null;
+  readonly cacheRead: Distribution | null;
+  readonly cacheWrite: Distribution | null;
+  readonly cacheHitRatio: Distribution | null;
+}
+
 export interface ArmTaskSummary {
   readonly armId: ArmId;
   readonly taskId: string;
@@ -58,6 +79,7 @@ export interface ArmTaskSummary {
   readonly cells: number;
   readonly outcomes: OutcomeCounts;
   readonly passStats: PassStats;
+  readonly tokenSplit: TokenSplitDistributions;
 }
 
 export interface ArmTierFrontSummary {
@@ -68,6 +90,7 @@ export interface ArmTierFrontSummary {
   readonly cells: number;
   readonly outcomes: OutcomeCounts;
   readonly passStats: PassStats;
+  readonly tokenSplit: TokenSplitDistributions;
 }
 
 export interface PartialScoreSummary {
@@ -128,6 +151,19 @@ export interface AdoptionSummary {
     readonly cacheRead: number;
     readonly cacheWrite: number;
     readonly total: number;
+    /**
+     * Headline spend summed over reported cells: `input + output` (`input` is uncached input;
+     * `reasoning` is inside `output`, never added again). Null when no cell reported usage.
+     */
+    readonly inputOutputTokens: number | null;
+    /** Strict GXP §8 `tokensIO` summed over cells (partial sums kept); null when unknown everywhere. */
+    readonly tokensIO: number | null;
+    /** False when any summed request was incomplete or coverage was unverified (legacy cells). */
+    readonly tokensIoComplete: boolean;
+    /** Requests summed into the arm-level coverage that were incomplete. */
+    readonly tokensIoIncompleteRequests: number;
+    /** `cacheRead / (input + cacheRead + cacheWrite)` over reported cells; null when unknown. */
+    readonly cacheHitRatio: number | null;
   };
   readonly costUsd: number;
   readonly searchCalls: number;
@@ -212,11 +248,20 @@ export function adoptionSummaryForCells(cells: readonly CellResult[]): AdoptionS
       preMutationCostUsd += numeric(metrics.preMutation.usage.costUsd);
     }
   }
+  const split = aggregateTokenSplit(cells.map((cell) => cell.metrics));
+  const tokensIo = aggregateTokensIO(cells.map((cell) => cell.metrics));
   return {
     cells: cells.length,
     verifiedPass,
     turns,
-    tokens,
+    tokens: {
+      ...tokens,
+      inputOutputTokens: split.inputOutputTokens,
+      tokensIO: tokensIo.tokensIO,
+      tokensIoComplete: tokensIo.tokensIoComplete,
+      tokensIoIncompleteRequests: tokensIo.tokensIoIncompleteRequests,
+      cacheHitRatio: split.cacheHitRatio,
+    },
     costUsd: Math.round(costUsd * 1e6) / 1e6,
     searchCalls,
     discoveryCalls,
@@ -425,6 +470,27 @@ function passStatsOf(cells: readonly CellResult[]): PassStats {
     tokens: distributionOf(passes.map((cell) => numeric(cell.metrics.usage.total))),
     costUsd: distributionOf(passes.map((cell) => numeric(cell.metrics.usage.costUsd))),
     wallTimeMs: distributionOf(passes.map((cell) => numeric(cell.metrics.wallTimeMs))),
+  };
+}
+
+function tokenSplitDistributionsOf(cells: readonly CellResult[]): TokenSplitDistributions {
+  const splits = cells
+    .filter((cell) => cell.outcome === "verified-pass")
+    .map((cell) => tokenSplitForCell(cell.metrics));
+  const distribution = (pick: (split: ReturnType<typeof tokenSplitForCell>) => number | null): Distribution | null => {
+    const values = splits.map(pick).filter((value): value is number => value !== null);
+    return values.length === 0 ? null : distributionOf(values);
+  };
+  const tokensIoValues = cells
+    .filter((cell) => cell.outcome === "verified-pass")
+    .map((cell) => tokensIoForCell(cell.metrics).tokensIO)
+    .filter((value): value is number => value !== null);
+  return {
+    tokensIO: tokensIoValues.length === 0 ? null : distributionOf(tokensIoValues),
+    inputOutputTokens: distribution((split) => split.inputOutputTokens),
+    cacheRead: distribution((split) => split.cacheRead),
+    cacheWrite: distribution((split) => split.cacheWrite),
+    cacheHitRatio: distribution((split) => split.cacheHitRatio),
   };
 }
 
@@ -759,6 +825,7 @@ export function buildReport(
         cells: groupCells.length,
         outcomes: countOutcomes(groupCells),
         passStats: passStatsOf(groupCells),
+        tokenSplit: tokenSplitDistributionsOf(groupCells),
       };
     })
     .sort((left, right) => left.armId.localeCompare(right.armId) || left.taskId.localeCompare(right.taskId));
@@ -776,6 +843,7 @@ export function buildReport(
         cells: groupCells.length,
         outcomes: countOutcomes(groupCells),
         passStats: passStatsOf(groupCells),
+        tokenSplit: tokenSplitDistributionsOf(groupCells),
       };
     })
     .sort((left, right) => left.armId.localeCompare(right.armId) || left.key.localeCompare(right.key));
@@ -884,7 +952,8 @@ export function formatReportSummary(report: BenchmarkReport): string {
           ? "$null"
           : `$${arm.costPerVerifiedSuccessUsd.toFixed(6)}`;
       const quota = arm.quotaPerVerifiedSuccess === null ? "quota $null/success" : `quota ${arm.quotaPerVerifiedSuccess.toFixed(6)}/success`;
-      return `${arm.armId} ${arm.verifiedSuccesses}/${arm.cells} verified ${cost}/success ${quota} (${arm.quotaProvenance})`;
+      const { inputOutputTokens, tokensIO, tokensIoComplete, cacheHitRatio } = arm.adoption.tokens;
+      return `${arm.armId} ${arm.verifiedSuccesses}/${arm.cells} verified ${cost}/success ${quota} (${arm.quotaProvenance}) inputOutputTokens=${inputOutputTokens ?? "null"} tokensIO=${tokensIO ?? "null"} tokensIoComplete=${tokensIoComplete} cacheRead=${arm.adoption.tokens.cacheRead} cacheWrite=${arm.adoption.tokens.cacheWrite} cacheHitRatio=${cacheHitRatio === null ? "null" : cacheHitRatio.toFixed(6)}`;
     })
     .join(", ");
   if (report.pairs.length === 0) {

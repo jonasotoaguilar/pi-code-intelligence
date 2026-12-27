@@ -52,6 +52,8 @@ function stringAt(value: unknown): string | undefined {
 /** One entry of the recorder's `tools` list, as much of it as decides an owner. */
 interface ToolOwnerRecord {
   readonly path: string | undefined;
+  /** How many entries named this tool; anything but exactly one decides no owner. */
+  readonly count: number;
 }
 
 /** The recorder's entries by tool name; a malformed record yields no entries at all. */
@@ -68,25 +70,30 @@ function entriesByName(inventory: unknown): ReadonlyMap<string, ToolOwnerRecord>
   for (const entry of tools) {
     const object = objectAt(entry);
     const name = object === undefined ? undefined : stringAt(object["name"]);
-    if (name === undefined || entries.has(name)) {
+    if (name === undefined) {
       continue;
     }
-    entries.set(name, { path: object === undefined ? undefined : stringAt(object["path"]) });
+    const prior = entries.get(name);
+    entries.set(name, {
+      path: prior?.path ?? (object === undefined ? undefined : stringAt(object["path"])),
+      count: (prior?.count ?? 0) + 1,
+    });
   }
   return entries;
 }
 
 /**
  * The owner of one name, decided only by the resource path the host reports for it:
- * this package's entry point is the replacement, `builtin:<name>` is the host's own tool, and
- * anything else — another extension, a missing path, no entry — is `unknown`.
+ * an accepted replacement path is the replacement, `builtin:<name>` is the host's own tool, and
+ * anything else — another extension, a missing path, no entry, or a second registration of the
+ * same name (no single owner) — is `unknown`.
  */
-function ownerOf(name: ReplacedToolName, entry: ToolOwnerRecord | undefined, packageExtensionPath: string): ToolOwner {
+function ownerOf(name: ReplacedToolName, entry: ToolOwnerRecord | undefined, acceptedPaths: readonly string[]): ToolOwner {
   const path = entry?.path;
-  if (path === undefined || path.length === 0) {
+  if (path === undefined || path.length === 0 || entry?.count !== 1) {
     return "unknown";
   }
-  if (path === packageExtensionPath) {
+  if (acceptedPaths.includes(path)) {
     return "replacement";
   }
   if (path === `${BUILTIN_TOOL_PATH_PREFIX}${name}`) {
@@ -95,14 +102,49 @@ function ownerOf(name: ReplacedToolName, entry: ToolOwnerRecord | undefined, pac
   return "unknown";
 }
 
+/** Extra accepted replacement paths per name, beyond the package entry point. */
+export type ExtraReplacementPaths = Readonly<Partial<Record<ReplacedToolName, readonly string[]>>>;
+
 /** Which implementation answered each replaced name, from the recorder's record. */
-export function ownershipFromInventory(inventory: unknown, packageExtensionPath: string): ToolOwnership {
+export function ownershipFromInventory(
+  inventory: unknown,
+  packageExtensionPath: string,
+  extraReplacementPaths?: ExtraReplacementPaths,
+): ToolOwnership {
   const entries = entriesByName(inventory);
   const ownership: Record<ReplacedToolName, ToolOwner> = { ...unknownOwnership() };
   for (const name of REPLACED_TOOL_NAMES) {
-    ownership[name] = ownerOf(name, entries.get(name), packageExtensionPath);
+    const accepted = [packageExtensionPath, ...(extraReplacementPaths?.[name] ?? [])];
+    ownership[name] = ownerOf(name, entries.get(name), accepted);
   }
   return ownership;
+}
+
+/**
+ * The bench grep extension an arm itself declares, resolved against the package root derived
+ * from `packageExtensionPath` (`<root>/extensions/index.ts`). GXP arms (S73) deliberately load
+ * only `benchmarks/agents/extensions/grep-v1.ts` and suppress the product extension, so that
+ * bench extension — not the package entry point — is their single `grep` owner. The path is
+ * derived from the arm's own `extensions` declaration (exactly one `grep-v1.ts` entry, resolved
+ * from the package root the caller already computed) rather than hardcoded here, and it is
+ * accepted only for `grep`, only when the arm claims `grep`, and only when the inventory holds
+ * exactly one `grep` registration (enforced in `ownerOf`). Every other name and arm keeps the
+ * package-entry-point rule unchanged.
+ */
+function benchGrepReplacementPaths(arm: ArmDefinition, packageExtensionPath: string): readonly string[] {
+  if (!claimedNames(arm).includes("grep")) {
+    return [];
+  }
+  const suffix = "/extensions/index.ts";
+  if (!packageExtensionPath.endsWith(suffix)) {
+    return [];
+  }
+  const packageRoot = packageExtensionPath.slice(0, -suffix.length);
+  const declared = (arm.extensions ?? []).filter((extension) => extension.endsWith("/grep-v1.ts"));
+  if (declared.length !== 1 || packageRoot.length === 0) {
+    return [];
+  }
+  return [`${packageRoot}/${declared[0]}`];
 }
 
 /** What one cell's record says, plus one failure line per claim it did not meet. */
@@ -130,7 +172,11 @@ function failureLine(arm: ArmDefinition, name: string, owner: ToolOwner, invento
   if (inventory === undefined) {
     return `${claim}no ownership record decided it: no record was written`;
   }
-  const observed = entriesByName(inventory).get(name)?.path;
+  const entry = entriesByName(inventory).get(name);
+  if (entry !== undefined && entry.count > 1) {
+    return `${claim}no ownership record decided it: the cell's tool record names ${name} ${entry.count} times, so no single owner decided it`;
+  }
+  const observed = entry?.path;
   if (observed === undefined) {
     return `${claim}no ownership record decided it: the cell's tool record has no owner for ${name}`;
   }
@@ -147,7 +193,8 @@ export function assessOwnership(
   inventory: unknown,
   packageExtensionPath: string,
 ): OwnershipAssessment {
-  const ownership = ownershipFromInventory(inventory, packageExtensionPath);
+  const benchGrepPaths = benchGrepReplacementPaths(arm, packageExtensionPath);
+  const ownership = ownershipFromInventory(inventory, packageExtensionPath, benchGrepPaths.length > 0 ? { grep: benchGrepPaths } : undefined);
   const failures = claimedNames(arm)
     .filter((name) => ownership[name as ReplacedToolName] !== "replacement")
     .map((name) => failureLine(arm, name, ownership[name as ReplacedToolName] ?? "unknown", inventory));

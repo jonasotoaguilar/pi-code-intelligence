@@ -1,0 +1,5 @@
+{
+  "name": "extension-workspace",
+  "private": true,
+  "type": "module"
+}

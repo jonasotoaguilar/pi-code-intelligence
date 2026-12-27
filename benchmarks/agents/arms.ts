@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 
 import type { ConfigLayer } from "../../contracts/config.ts";
 import { QUIET_TOOLS_DISABLED, QUIET_TOOLS_ENV } from "../../lib/pi/compat/replacement-gate.ts";
+import { GREP_V1_ENV } from "./extensions/grep-v1.ts";
 import { WORKFLOW_ENV } from "./extensions/workflow-playbook.ts";
+import { GR_ISOLATED_LAYER } from "./variants/grep-v1.ts";
+import { DISCOVERY_V1_CARRIER_TOOL, DISCOVERY_V1_ENV } from "./extensions/discovery-v1.ts";
 import { TOOL_OWNER_RECORDER } from "./ownership.ts";
 import type { ArmDefinition, ArmFeatures, ArmId, ContextGateKey } from "./types.ts";
 
@@ -71,6 +74,10 @@ const BASH_DISCOVERY_GUARD_EXTENSION = "benchmarks/agents/extensions/bash-discov
 const BASH_EXPLORING_EXTENSION = "benchmarks/agents/extensions/bash-exploring.ts";
 const SEARCH_INTENTS_EXTENSION = "benchmarks/agents/extensions/search-intents.ts";
 const CODEMODE_GUIDANCE_EXTENSION = "benchmarks/agents/extensions/codemode-guidance.ts";
+const DISCOVERY_V1_EXTENSION = "benchmarks/agents/extensions/discovery-v1.ts";
+const L1S_SEARCH_EXTENSION = "benchmarks/agents/extensions/l1s-search.ts";
+const LR_RENDERER_EXTENSION = "benchmarks/agents/extensions/lr-renderer.ts";
+const GREP_V1_EXTENSION = "benchmarks/agents/extensions/grep-v1.ts";
 
 const NATIVE: ArmDefinition = {
   id: "A",
@@ -1091,6 +1098,9 @@ export const CONTEXT_GATE_MATRIX_ARMS: readonly ArmDefinition[] = [
 
 /** How an arm deviates from shipped defaults, for the run manifest. */
 export function armDeviationNote(arm: ArmDefinition): string {
+  if (arm.id === "GR0" || arm.id === "GR1" || arm.id === "GR2" || arm.id === "GR3" || arm.id === "GR3N" || arm.id === "GR3E" || arm.id === "GR4" || arm.id === "GR4N" || arm.id === "GR4E" || arm.id === "GR5" || arm.id === "GR3F" || arm.id === "GR4F") {
+    return "GXP v1 isolated GR layer (grep the only replacement; search/rewrite/explore/augmentation/recall/outputShaping/contextReuse/searchOperations/structuredToolOutputs off) with only benchmarks/agents/extensions/grep-v1.ts loaded; the product package extension is not loaded, so its own grep registration cannot fire and the bench extension is the single grep owner";
+  }
   if (arm.id === PRODUCT_SEARCH_HIDDEN.id) {
     return "HEAD shipped defaults (stock S) plus integration.hideTools [grep, find, ls] on through the global integration layer; hideTools [] (SH absent) is the byte-identical native control";
   }
@@ -1208,6 +1218,286 @@ const CODE_ONLY_GUIDANCE: ArmDefinition = {
 };
 
 export const CODEMODE_GUIDANCE_ARMS: readonly ArmDefinition[] = [PRODUCT_SEARCH_CODEMODE_GUIDANCE, CODE_ONLY_GUIDANCE];
+
+/* -------------------------------------------------------------------------- */
+/* Discovery-v1 textual arms (T25, S64/S66-C0): selectable only, never default */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The textual/structural discovery-v1 arms, registered from the literal catalogue in
+ * `variants/discovery-v1.ts` through the benchmark-only `discovery-v1.ts` extension (see its
+ * header for why that seam and no config knob). Separate list: never in `ARMS`, never in a
+ * default plan, selectable only on `workflow`/`tooling`/`arch`/`hard`. Product defaults are
+ * untouched — injecting these arms changes no shipped layer.
+ *
+ * Pending, deliberately unregistered: I/IL (inspect_files tool)
+ * and G0-G2 (native-grep observation/enrichment). Catalogue D is also unregistered: its id is
+ * already the recorded gate arm in `ARMS`, so DR/DE isolate its two guides instead.
+ *
+ * L1S/LN are the exception to the text-seam mechanism below: they load `l1s-search.ts`, which
+ * suppresses the production registration (layer below) and re-registers the real
+ * `createSearchTool` handler under the exact SEARCH_V1 declaration (LN: name `code_search`,
+ * no alias), because the schema/limit and rename steps cannot be reached by the text seams.
+ */
+function discoveryArm(
+  base: ArmDefinition,
+  id: ArmDefinition["id"],
+  label: string,
+  summary: string,
+  extra: Partial<ArmDefinition> = {},
+): ArmDefinition {
+  return {
+    ...base,
+    id,
+    label,
+    summary,
+    // The variant travels in the cell env the extension reads; the quiet-tools switch rides
+    // along exactly on the arms whose base already sets it.
+    cellEnv: { ...(base.cellEnv ?? {}), [DISCOVERY_V1_ENV]: id },
+    ...extra,
+  };
+}
+
+const DISCOVERY_SP: ArmDefinition = discoveryArm(
+  PRODUCT_SEARCH,
+  "SP",
+  "discovery-sp",
+  "Arm S with SEARCH_PROMPT_GUIDELINES replaced by the single P guideline; the rest of S unchanged.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+
+// L0S: native A catalog/handlers plus the current S search; no rewrite, no replacements. Its
+// layer branch below pins exactly that (search ships on, rewrite off, additive, no replacements).
+const DISCOVERY_L0S_BASE: ArmDefinition = {
+  id: "L0S",
+  label: "discovery-l0s",
+  summary:
+    "Native A catalogue and handlers plus the current S search; no rewrite and no replacements.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: [...NATIVE_TOOLS, "search"],
+  backendTools: ["search"],
+};
+
+// LD onward: the hidden carrier must be allowlisted for its prepareLoadout hook to be collected,
+// and hidden so the visible tool list stays L0S's. `expectedHiddenTools` is the runner's check.
+const DISCOVERY_LDS_TOOLS: readonly string[] = [...DISCOVERY_L0S_BASE.tools, DISCOVERY_V1_CARRIER_TOOL];
+const DISCOVERY_LD: ArmDefinition = discoveryArm(DISCOVERY_L0S_BASE, "LD", "discovery-ld",
+  "L0S changing only the search description and snippet to SEARCH_V1.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION], tools: DISCOVERY_LDS_TOOLS, expectedHiddenTools: [DISCOVERY_V1_CARRIER_TOOL] });
+const DISCOVERY_LG: ArmDefinition = discoveryArm(DISCOVERY_LD, "LG", "discovery-lg",
+  "LD without search prompt guidelines.");
+const DISCOVERY_LP: ArmDefinition = discoveryArm(DISCOVERY_LD, "LP", "discovery-lp",
+  "Text-only LP (L1S's schema/limit step is pending): LD text with P as the only search guideline.");
+const DISCOVERY_LE: ArmDefinition = discoveryArm(DISCOVERY_LD, "LE", "discovery-le",
+  "Text-only LE (L1S's schema/limit step is pending): LD text with the LE alternative guideline as the only search guideline.");
+const DISCOVERY_LP2: ArmDefinition = discoveryArm(DISCOVERY_LD, "LP2", "discovery-lp2",
+  "Text-only LP2: LP with only the first sentence of P replaced; no new triggers.");
+
+// L1S: L0S's catalog plus the SEARCH_V1 declaration over the real handler, registered by the
+// bench extension (production search suppressed by the layer below, so the extension owns the
+// name). LN: same, declared as code_search with no simultaneous search alias; the production
+// handler still authorizes/labels evidence under its backend name `search` internally, so the
+// rename is exact at the declared surface and combined at backend-provenance level.
+const DISCOVERY_L1S: ArmDefinition = discoveryArm(DISCOVERY_L0S_BASE, "L1S", "discovery-l1s",
+  "LG with the SEARCH_V1 schema and public limit maximum 40 (also when limit is absent), handler defaults otherwise preserved; empty guidelines.",
+  { extensions: [PACKAGE_EXTENSION, L1S_SEARCH_EXTENSION] });
+const DISCOVERY_LN: ArmDefinition = discoveryArm(DISCOVERY_L1S, "LN", "discovery-ln",
+  "L1S with the search tool declared as code_search in every registry, no simultaneous search alias; description/snippet/schema preserved.",
+  { tools: [...NATIVE_TOOLS, "code_search"] });
+
+// LR/LPR (R group): L1S's SEARCH_V1 declaration and real handler wrapped by the bench
+// compact renderer (lr-renderer.ts), which owns the `search` name exactly like L1S (the
+// layer below suppresses the production registration for LR/LPR too). LR keeps L1S's empty
+// guidelines; LPR adds P as the only guideline (the bench extension reads the variant from
+// the cell env). Retrieval/ranking unchanged; no product default moves.
+const DISCOVERY_LR: ArmDefinition = discoveryArm(DISCOVERY_L1S, "LR", "discovery-lr",
+  "L1S with the compact budget renderer (8 initial locations without explicit limit, max 40, 3200 visible UTF-8 bytes, 240 per snippet); retrieval and ranking unchanged.",
+  { extensions: [PACKAGE_EXTENSION, LR_RENDERER_EXTENSION] });
+const DISCOVERY_LPR: ArmDefinition = discoveryArm(DISCOVERY_L1S, "LPR", "discovery-lpr",
+  "LP surface (SEARCH_V1 text/schema plus P as the only search guideline) with the same compact budget renderer as LR; retrieval and ranking unchanged.",
+  { extensions: [PACKAGE_EXTENSION, LR_RENDERER_EXTENSION] });
+
+const DISCOVERY_CM: ArmDefinition = discoveryArm(
+  CODE_ONLY,
+  "CM",
+  "discovery-cm",
+  "CO with the CM codemode guidance section instead of COG's; the COG extension is not loaded.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+
+// RE base for the D guides: SMIN's minimal surface but with read+edit replacements and native
+// bash (its layer branch below pins replaceTools [read, edit]).
+const DISCOVERY_RE_BASE: ArmDefinition = {
+  id: "RE",
+  label: "discovery-re",
+  summary: "SMIN with replaceTools [read, edit] and native bash.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [PACKAGE_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  integration: { mode: "replacement", replaceTools: ["read", "edit"] },
+  cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED },
+};
+const DISCOVERY_RE: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "RE", "discovery-re",
+  "SMIN with replaceTools [read, edit] and native bash; shipped read/edit guidelines.");
+const DISCOVERY_DR: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "DR", "discovery-dr",
+  "RE applying only the D read guide.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] });
+const DISCOVERY_DE: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "DE", "discovery-de",
+  "RE applying only the D edit guide.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] });
+
+const DISCOVERY_DG: ArmDefinition = discoveryArm(DISCOVERY_RE_BASE, "DG", "discovery-dg",
+  "RE applying both D guides; catalogue id D is occupied by the historical explore arm, so the combined guide arm is DG.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] });
+
+const DISCOVERY_SEDG: ArmDefinition = discoveryArm(
+  REPLACEMENT_ABLATION_EDIT,
+  "SEDG",
+  "discovery-sedg",
+  "SED (edit-only replacement base) applying the DE edit guide text.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+const DISCOVERY_SBSG: ArmDefinition = discoveryArm(
+  REPLACEMENT_ABLATION_BASH,
+  "SBSG",
+  "discovery-sbsg",
+  "SBS (bash-only replacement base) with the bash guidelines replaced by the single SBSG guide.",
+  { extensions: [PACKAGE_EXTENSION, DISCOVERY_V1_EXTENSION] },
+);
+
+// E0: A's exact services/tool list/layer, plus only the discovery extension loaded (a no-op for
+// this variant: no tool, no text), isolating the cost of loading that extension.
+const DISCOVERY_E0: ArmDefinition = {
+  id: "E0",
+  label: "discovery-e0",
+  summary:
+    "Same services and tools as A with zero extra tools, loading only the discovery extension; " +
+    "the effective profile must equal A's byte for byte.",
+  features: { explore: false, recall: false, outputShaping: false },
+  extensions: [DISCOVERY_V1_EXTENSION],
+  tools: NATIVE_TOOLS,
+  backendTools: [],
+  cellEnv: { [DISCOVERY_V1_ENV]: "E0" },
+};
+
+/** The discovery-v1 arms, selectable on `workflow`/`tooling`/`arch`/`hard`; never a default plan. */
+export const DISCOVERY_V1_ARMS: readonly ArmDefinition[] = [
+  DISCOVERY_SP,
+  DISCOVERY_L0S_BASE,
+  DISCOVERY_LD,
+  DISCOVERY_LG,
+  DISCOVERY_L1S,
+  DISCOVERY_LN,
+  DISCOVERY_LP,
+  DISCOVERY_LR,
+  DISCOVERY_LPR,
+  DISCOVERY_LE,
+  DISCOVERY_LP2,
+  DISCOVERY_CM,
+  DISCOVERY_RE,
+  DISCOVERY_DR,
+  DISCOVERY_DE,
+  DISCOVERY_DG,
+  DISCOVERY_SEDG,
+  DISCOVERY_SBSG,
+  DISCOVERY_E0,
+];
+
+/* -------------------------------------------------------------------------- */
+/* GXP v1 structural-grep arms (T32/T33, S73/S75/S76): GR0/GR1 + GR3/GR4 family */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * GR0/GR1: the GXP v1 grep arms. Separate list, never in `ARMS` or a default plan,
+ * selectable on `workflow`/`tooling`/`arch`/`hard`/`repos`/`large-v1`. The arms load
+ * ONLY the bench grep-v1 extension (no package extension), so the product's own grep
+ * registration is suppressed through the isolated layer (`GR_ISOLATED_LAYER`):
+ * search/rewrite/explore/etc. off, grep the single replacement, and the bench
+ * extension registers exactly one `grep`. GR2B and the GN name diagnostic stay
+ * unregistered (see `GXP_GREP_PENDING_ARMS` in the extension) until their behaviour exists.
+ */
+function grepV1Arm(id: ArmDefinition["id"], label: string, summary: string): ArmDefinition {
+  return {
+    id,
+    label,
+    summary,
+    features: { explore: false, recall: false, outputShaping: false },
+    extensions: [GREP_V1_EXTENSION],
+    tools: [...NATIVE_TOOLS],
+    backendTools: [],
+    integration: { mode: "replacement", replaceTools: ["grep"] },
+    cellEnv: { [QUIET_TOOLS_ENV]: QUIET_TOOLS_DISABLED, [GREP_V1_ENV]: id },
+  };
+}
+
+const GXP_GR0: ArmDefinition = grepV1Arm(
+  "GR0",
+  "gxp-gr0-native-grep-wrapper",
+  "Exact wrapper over native grep (GR_ISOLATED_LAYER, one bench-registered grep, no package extension): schema/metadata/result/errors identical to A, measuring infrastructure cost.",
+);
+
+const GXP_GR1: ArmDefinition = grepV1Arm(
+  "GR1",
+  "gxp-gr1-enriched-grep",
+  "The current product enriched grep only (GR_ISOLATED_LAYER, composed through createGrepReplacementTool by the bench extension, guides and skippedNote intact); GR0 measures the package it adds.",
+);
+
+const GXP_GR2: ArmDefinition = grepV1Arm(
+  "GR2",
+  "gxp-gr2-hot-index-definition",
+  "GR0 plus one optional Definition location from an already-available snapshot (20 ms/180-byte budget, skip counters; no snapshot starts, scans or DB opens) (GR_ISOLATED_LAYER).",
+);
+
+const GXP_GR3: ArmDefinition = grepV1Arm(
+  "GR3",
+  "gxp-gr3-mode-grep",
+  "Native text grep + optional mode (text|definition|callers|tests|impact), zero guidelines; structural requests resolve through CIE before native.execute (GR_ISOLATED_LAYER).",
+);
+const GXP_GR3N: ArmDefinition = grepV1Arm(
+  "GR3N",
+  "gxp-gr3n-mode-neutral",
+  "GR3 with neutralGuide as the only guideline.",
+);
+const GXP_GR3E: ArmDefinition = grepV1Arm(
+  "GR3E",
+  "gxp-gr3e-mode-example",
+  "GR3 with modeGuide as the only guideline.",
+);
+const GXP_GR4: ArmDefinition = grepV1Arm(
+  "GR4",
+  "gxp-gr4-relations-grep",
+  "Native text grep + optional relations array (1-4 unique of definition|callers|tests|impact), zero guidelines; structural requests resolve through CIE before native.execute (GR_ISOLATED_LAYER).",
+);
+const GXP_GR4N: ArmDefinition = grepV1Arm(
+  "GR4N",
+  "gxp-gr4n-relations-neutral",
+  "GR4 with neutralGuide as the only guideline.",
+);
+const GXP_GR4E: ArmDefinition = grepV1Arm(
+  "GR4E",
+  "gxp-gr4e-relations-example",
+  "GR4 with relationsGuide as the only guideline.",
+);
+const GXP_GR5: ArmDefinition = grepV1Arm(
+  "GR5",
+  "gxp-gr5-mode-plus-definition",
+  "GR3E (mode field + modeGuide) with GR2 definition enrichment on textual calls only; structural calls resolve via CIE as GR3E (GR_ISOLATED_LAYER).",
+);
+const GXP_GR3F: ArmDefinition = grepV1Arm(
+  "GR3F",
+  "gxp-gr3f-mode-field-isolation",
+  "GR3 field-isolation form: common snippet/description/field text; only the extra field name/type/values differ from GR4F.",
+);
+const GXP_GR4F: ArmDefinition = grepV1Arm(
+  "GR4F",
+  "gxp-gr4f-relations-field-isolation",
+  "GR4 field-isolation form: common snippet/description/field text; only the extra field name/type/values differ from GR3F.",
+);
+
+/** The implemented GXP v1 grep arms, selectable only; never a default plan or `ARMS`. */
+export const GXP_GREP_ARMS: readonly ArmDefinition[] = [GXP_GR0, GXP_GR1, GXP_GR2, GXP_GR3, GXP_GR3N, GXP_GR3E, GXP_GR4, GXP_GR4N, GXP_GR4E, GXP_GR5, GXP_GR3F, GXP_GR4F];
 
 /**
  * Bench-only typed-search-operations arm (roadmap T5): stock S surface plus only
@@ -1333,6 +1623,8 @@ export function armById(id: ArmId): ArmDefinition {
     ...HIDE_TOOLS_ARMS,
     ...SURFACE_VARIANT_ARMS,
     ...REPLACEMENT_ABLATION_ARMS,
+    ...DISCOVERY_V1_ARMS,
+    ...GXP_GREP_ARMS,
     PRODUCT_SEARCH,
     PRODUCT_SEARCH_ONLY,
     VANILLA_CODEMODE,
@@ -1347,9 +1639,28 @@ export function armById(id: ArmId): ArmDefinition {
 
 /** The global configuration layer an arm writes into its isolated agent directory. */
 export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
+  // GR0/GR1: the isolated GR0-GR5 layer, verbatim (GXP section 3). The arms load no
+  // package extension, so this layer is the effective declared configuration: grep is
+  // the only replacement and search/rewrite/explore stay off. Only these arms write it.
+  if (arm.id === "GR0" || arm.id === "GR1" || arm.id === "GR2" || arm.id === "GR3" || arm.id === "GR3N" || arm.id === "GR3E" || arm.id === "GR4" || arm.id === "GR4N" || arm.id === "GR4E" || arm.id === "GR5" || arm.id === "GR3F" || arm.id === "GR4F") {
+    return {
+      integration: { mode: GR_ISOLATED_LAYER.integration.mode, replaceTools: [...GR_ISOLATED_LAYER.integration.replaceTools], hideTools: [...GR_ISOLATED_LAYER.integration.hideTools] },
+      providers: { structural: GR_ISOLATED_LAYER.providers.structural, textual: GR_ISOLATED_LAYER.providers.textual },
+      features: { ...GR_ISOLATED_LAYER.features },
+    };
+  }
   // SI suppresses the package's production search registration so its bench extension can own
   // the same tool name `search`; only this flag changes, keeping the shipped S-base integration.
   if (arm.id === PRODUCT_SEARCH_INTENTS.id) return { features: { search: false } };
+  // L1S/LN: suppress the production search registration so the bench l1s-search extension
+  // owns the declared name (search / code_search) over the real handler; rewrite off and no
+  // replacements, exactly like the rest of the L family.
+  if (arm.id === "L1S" || arm.id === "LN" || arm.id === "LR" || arm.id === "LPR") {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "additive", replaceTools: [] },
+    };
+  }
   // SNORW/SMIN suppress production registration of the declared-but-unused tools; only these
   // flags are written, so every other arm's layer stays byte-identical.
   if (arm.id === PRODUCT_SEARCH_NO_REWRITE.id) return { features: { rewrite: false } };
@@ -1357,6 +1668,25 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
   // Ablation arms: vanilla Pi plus one replacement. The layer pins search/rewrite off (both
   // ship on) and exactly that one replacement, so the resolved config differs from the shipped
   // defaults only by those three keys; every other arm's layer stays byte-identical.
+  // Discovery L family: the current S search on (shipped default), rewrite off, native A
+  // handlers and no replacements; only these keys are written.
+  if (["L0S", "LD", "LG", "LP", "LE", "LP2"].includes(arm.id)) {
+    return { features: { rewrite: false }, integration: { mode: "additive", replaceTools: [] } };
+  }
+  // Discovery RE family: SMIN's minimal surface with read+edit replacements and native bash.
+  if (["RE", "DR", "DE"].includes(arm.id)) {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "replacement", replaceTools: ["read", "edit"] },
+    };
+  }
+  // SEDG/SBSG keep their ablation base's exact layer; only the bench text extension differs.
+  if (arm.id === DISCOVERY_SEDG.id || arm.id === DISCOVERY_SBSG.id) {
+    return {
+      features: { search: false, rewrite: false },
+      integration: { mode: "replacement", replaceTools: [...(arm.integration?.replaceTools ?? [])] },
+    };
+  }
   if (REPLACEMENT_ABLATION_ARMS.some((candidate) => candidate.id === arm.id)) {
     return {
       features: { search: false, rewrite: false },
@@ -1423,6 +1753,8 @@ export function featureLayerForArm(arm: ArmDefinition): ConfigLayer {
     arm.id === CODE_ONLY.id ||
     arm.id === PRODUCT_SEARCH_CODEMODE_GUIDANCE.id ||
     arm.id === CODE_ONLY_GUIDANCE.id ||
+    arm.id === DISCOVERY_SP.id ||
+    arm.id === DISCOVERY_CM.id ||
     SEARCH_ADOPTION_ARMS.some((candidate) => candidate.id === arm.id)
   )
     return {};

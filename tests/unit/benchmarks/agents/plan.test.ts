@@ -339,6 +339,19 @@ test("a one-repetition plan keeps its heading and still says how the caps apply"
   );
 });
 
+test("choice-v1 defaults stay the C1 arms while the GXP cycle-2 arms are selectable only", () => {
+  const suite = SUITES["choice-v1"];
+  assert.deepEqual(suite.arms.map((a) => a.id), ["A", "S", "SP", "L0S", "LD", "LG", "L1S", "LP", "LE", "LN"]);
+  const selectable = (suite.selectableArms ?? []).map((a) => a.id);
+  for (const id of ["A", "GR0", "GR3", "GR3N", "GR3E", "GR4", "GR4N", "GR4E"]) {
+    assert.ok(selectable.includes(id as never), `choice-v1 selectable includes ${id}`);
+  }
+  for (const id of ["GR1", "GR2", "GR5", "GR3F", "GR4F"]) {
+    assert.equal(selectable.includes(id as never), false, `choice-v1 selectable excludes ${id}`);
+  }
+  assert.equal(suite.firstBatch, true);
+});
+
 test("a repetition count below one or above the cap is refused instead of planned", () => {
   for (const repetitions of [0, -1, 1.5, Number.NaN, MAX_REPETITIONS + 1]) {
     assert.throws(

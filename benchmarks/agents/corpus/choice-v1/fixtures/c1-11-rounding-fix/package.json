@@ -1,0 +1,5 @@
+{
+  "name": "money-service",
+  "private": true,
+  "type": "module"
+}

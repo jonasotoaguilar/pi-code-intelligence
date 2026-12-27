@@ -4,8 +4,8 @@ import {
   type AutoTestAggregate,
   type TestCommandAggregate,
 } from "./aggregates.ts";
-import { ARGUMENT_SELECTORS, zeroArgumentCounts } from "./metrics.ts";
-import type { ArgumentCounts, ArgumentSelector, CellResult, ShellCommandMetrics, TaskFront, TaskTier } from "./types.ts";
+import { ARGUMENT_SELECTORS, aggregateTokenSplit, zeroArgumentCounts } from "./metrics.ts";
+import type { ArgumentCounts, ArgumentSelector, CellResult, ShellCommandMetrics, TaskFront, TaskTier, TokenSplit } from "./types.ts";
 
 /**
  * The three fronts the realignment measures, per tier.
@@ -38,6 +38,12 @@ export interface RollupEntry {
   readonly wallTimeMs: number;
   readonly costUsd: number;
   readonly tokens: TokenTotals;
+  /**
+   * Derived split summed over reported cells: headline `input + output` (`input` is uncached
+   * input), cache tokens separate, `cacheHitRatio` over prompt tokens. Nulls when no cell in the
+   * entry reported usage — unknown is never 0. `tokens` above keeps its legacy meaning.
+   */
+  readonly tokenSplit: TokenSplit;
   readonly toolCalls: Readonly<Record<string, number>>;
   /**
    * The argument shapes summed across the entry's cells: how often the batched and selected forms
@@ -171,6 +177,8 @@ export interface RepetitionRollup {
   readonly turns: number;
   readonly wallTimeMs: number;
   readonly costUsd: number;
+  /** Derived token split summed over this repetition's reported cells; nulls when none reported. */
+  readonly tokenSplit: TokenSplit;
   /** The averages over the repetition's passing cells, with the same rule as the tier rollup. */
   readonly onSuccess?: {
     readonly cells: number;
@@ -287,6 +295,7 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
         // Rounded to the micro-dollar the usage records already carry, so the file stays readable.
         costUsd: Math.round(entry.totals.costUsd * 1e6) / 1e6,
         tokens: entry.tokens,
+        tokenSplit: aggregateTokenSplit(entry.cellList.map((cell) => cell.metrics)),
         toolCalls: entry.toolCalls,
         argumentCounts: entry.argumentCounts,
         ...(entry.shellCommands === undefined ? {} : { shellCommands: entry.shellCommands }),
@@ -304,11 +313,15 @@ export function rollupByTierAndFront(cells: readonly CellResult[]): readonly Rol
  */
 export function rollupByRepetition(cells: readonly CellResult[]): readonly RepetitionRollup[] {
   const entries = new Map<number, CellTotals>();
+  const cellsByRepetition = new Map<number, CellResult[]>();
 
   for (const cell of cells) {
     const totals = entries.get(cell.repetition) ?? zeroTotals();
     addCellTotals(totals, cell);
     entries.set(cell.repetition, totals);
+    const list = cellsByRepetition.get(cell.repetition) ?? [];
+    list.push(cell);
+    cellsByRepetition.set(cell.repetition, list);
   }
 
   return [...entries.entries()]
@@ -321,6 +334,7 @@ export function rollupByRepetition(cells: readonly CellResult[]): readonly Repet
       turns: totals.turns,
       wallTimeMs: totals.wallTimeMs,
       costUsd: Math.round(totals.costUsd * 1e6) / 1e6,
+      tokenSplit: aggregateTokenSplit((cellsByRepetition.get(repetition) ?? []).map((cell) => cell.metrics)),
       ...(totals.verified === 0 ? {} : { onSuccess: onSuccessOf(totals) }),
     }));
 }

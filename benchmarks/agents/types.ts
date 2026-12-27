@@ -21,7 +21,9 @@ export type SuiteName =
   | "autotest"
   | "autotest-tdd"
   | "workflow"
-  | "tooling";
+  | "tooling"
+  | "choice-v1"
+  | "large-v1";
 
 export type ArmId =
   | "A"
@@ -88,7 +90,43 @@ export type ArmId =
   | "SMIN"
   | "SRD"
   | "SED"
-  | "SBS";
+  | "SBS"
+  // Discovery-v1 textual arms (T25); catalogue D stays unregistered, its id is the gate arm above.
+  | "SP"
+  | "DG"
+  | "L0S"
+  | "L1S"
+  | "LN"
+  | "LD"
+  | "LG"
+  | "LP"
+  | "LR"
+  | "LPR"
+  | "LE"
+  | "LP2"
+  | "CM"
+  | "RE"
+  | "DR"
+  | "DE"
+  | "SEDG"
+  | "SBSG"
+  | "E0"
+  // GXP v1 structural-grep arms (T32/T33): GR0 native wrapper, GR1 product enriched grep,
+  // GR2 hot-index definition enrichment, GR3/GR4 structural mode/relations family
+  // (+field-isolation F forms), GR5 = GR3E + GR2 on textual calls.
+  // GR2B and the GN diagnostic stay unregistered until their behaviour exists.
+  | "GR0"
+  | "GR1"
+  | "GR2"
+  | "GR3"
+  | "GR3N"
+  | "GR3E"
+  | "GR4"
+  | "GR4N"
+  | "GR4E"
+  | "GR5"
+  | "GR3F"
+  | "GR4F";
 
 /**
  * Outcome of preparing the CodeGraph index an arm's tools answer from.
@@ -282,6 +320,15 @@ export interface AutoTestArmConfig {
   readonly noRerunGuidance?: boolean;
 }
 
+/** The six choice-v1 families (DISCOVERY_EXPERIMENTS_V1 §6 C1), two prompts each. */
+export type ChoiceFamily =
+  | "name-search"
+  | "symptom-search"
+  | "inventory"
+  | "known-location"
+  | "history"
+  | "targeted-change";
+
 export type TaskClass =
   | "structural-edit"
   | "caller-impact"
@@ -347,7 +394,9 @@ export interface AgentTask {
    */
   readonly gold?: readonly string[];
   /** The committed fixture a cell copies; absent means the Stage B agents fixture. */
-  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest" | "autotest-tdd" | "tooling";
+  readonly fixture?: "agents" | "non-code" | "headroom" | "hard" | "autotest" | "autotest-tdd" | "tooling" | "choice-v1";
+  /** Choice-v1 family of this prompt; absent outside that suite. */
+  readonly choiceFamily?: ChoiceFamily;
   /**
    * Known-hard/unfair floor task: failed in both arms across the recorded runs, so its cells are
    * reported in their own bucket and excluded from the `decision` paired denominator. Default false.
@@ -387,6 +436,14 @@ export interface AgentTask {
   readonly change?: {
     readonly files: number;
     readonly netLines: number;
+    /** Gross inserted+deleted lines across the reference change's source files (large-v1). */
+    readonly grossLines?: number;
+    /** Source lines of code of the pinned repository at its parent commit (large-v1). */
+    readonly repoLoc?: number;
+    /** Full SHA of the reference change commit this task re-derives; provenance only, never in a cell. */
+    readonly changeCommit?: string;
+    /** Test command the independent verifier runs inside the worktree (large-v1). */
+    readonly testCommand?: string;
   };
   readonly search?: {
     readonly directory: string;
@@ -486,6 +543,8 @@ export interface RunPlan {
   readonly seed: number;
   /** Alternate baseline checkout for baseline-package arms; absent when not supplied. */
   readonly baselinePackageRoot?: string;
+  /** First-batch stop (choice-v1): end each cell at its first tool batch; absent/false is the default full-trajectory behaviour. */
+  readonly firstBatch?: boolean;
   /** Whether `--approve` workspace trust was aligned across every arm in this plan. */
   readonly approveWorkspaces?: boolean;
   readonly arms: readonly ArmDefinition[];
@@ -504,6 +563,20 @@ export interface TokenUsage {
   readonly reasoning: number | undefined;
   readonly total: number;
   readonly costUsd: number | undefined;
+}
+
+/**
+ * Derived token view (S7/S33/S34): reported spend is `input + output` — `input` is uncached
+ * input per the cache semantics in `metrics.ts` (`cacheHitRatio`), so cache tokens are reported
+ * separately beside it, never inside the headline. `reasoning` is a subset of `output` and is
+ * already included there; it is never added again. Every field is `null` when unknown (no
+ * reported usage, or no prompt tokens for the ratio) — never 0 as a stand-in for unknown.
+ */
+export interface TokenSplit {
+  readonly inputOutputTokens: number | null;
+  readonly cacheRead: number | null;
+  readonly cacheWrite: number | null;
+  readonly cacheHitRatio: number | null;
 }
 
 export type UsageSource = "message-usage" | "session-stats" | "unreported";
@@ -697,6 +770,20 @@ export interface CellMetrics {
   readonly costSource: CostSource;
   /** `cacheRead / (input + cacheRead + cacheWrite)` as reported; undefined with no prompt tokens. */
   readonly cacheHitRatio: number | undefined;
+  /**
+   * Strict GXP §8 metric: sum of `tokensIO` (input + output, cache excluded) over the cell's
+   * complete per-request usages, computed before any zero-defaulting. `null` when no request
+   * reported both fields as safe non-negative integers — unknown, never 0. A partial sum is
+   * kept when some requests are incomplete (see `tokensIoComplete`). Absent on records that
+   * predate this instrumentation; the report fallback then derives it from `usage`.
+   */
+  readonly tokensIO?: number | null;
+  /** True only when at least one request was complete and none was incomplete. */
+  readonly tokensIoComplete?: boolean;
+  /** Requests whose usage reported both input and output as safe non-negative integers. */
+  readonly tokensIoCompleteRequests?: number;
+  /** Requests actually emitted whose usage was missing or invalid in input/output. */
+  readonly tokensIoIncompleteRequests?: number;
   // Optional instrumentation added for the T12/autotest-tdd suite; older records keep their shape.
   readonly testCommandsTotal?: number;
   readonly testCommandsFull?: number;
@@ -773,6 +860,38 @@ export interface VerifierResult {
   readonly partialScoreSource?: "gold-file-set" | "editable-files" | "tap-summary" | "subtests";
 }
 
+/** One observed first-batch tool call: name, raw arguments, and argument validity for the arm. */
+export interface FirstBatchCall {
+  readonly toolName: string;
+  readonly args: unknown;
+  /** True when args are a plain object and the tool is in the arm's declared set. */
+  readonly valid: boolean;
+}
+
+/**
+ * The recorded first natural choice of a choice-v1 cell (S66 C1): the first batch of tool
+ * calls (empty for a direct answer), never counted as a task success.
+ */
+export interface FirstBatchRecord {
+  readonly reason: "first-batch-stop";
+  readonly directAnswer: boolean;
+  readonly calls: readonly FirstBatchCall[];
+  /** Tool names the host declared to the model in this cell, when observed. */
+  readonly declaredTools?: readonly string[];
+  /** Prompt tokens of the first request (input + cache read + cache write), when reported. */
+  readonly promptTokens?: number;
+  /** Provider-reported cost of the measured first request(s), when reported. */
+  readonly costUsd?: number;
+  /** Visible prefix bytes of the first request as built by the trajectory builder (0 when unobservable). */
+  readonly prefixBytes?: number;
+  /** Model generation time of the first request in ms, when derivable; null when unknown. */
+  readonly modelMs?: number | null;
+}
+
+// "first-batch-stop" is recorded at runtime for choice-v1 cells (see FirstBatchRecord);
+// it is deliberately not a CellOutcome member here: report.ts's exhaustive outcome counts
+// (outside this change's surfaces) keep counting only full-trajectory outcomes, and
+// countOutcomes already ignores outcomes outside its list.
 export type CellOutcome =
   | "verified-pass"
   | "verified-fail"
@@ -844,6 +963,8 @@ export interface CellResult {
   readonly provenance?: CellProvenance;
   /** Stable per-conversation session id (S20); absent when the cell ran ephemeral. */
   readonly sessionId?: string;
+  /** First-batch decision record (choice-v1 only); absent on full-trajectory cells. */
+  readonly firstBatch?: FirstBatchRecord;
 }
 
 export type PilotStop = "completed" | "budget" | "attempts";

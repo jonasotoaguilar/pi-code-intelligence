@@ -159,6 +159,7 @@ test("cells are grouped by repetition without changing the tier and front report
         wallTimeMs: 1_000,
         costUsd: 0.001,
         onSuccess: { cells: 1, turns: 4, wallTimeMs: 1_000, costUsd: 0.001 },
+        tokenSplit: { inputOutputTokens: 110, cacheRead: 50, cacheWrite: 0, cacheHitRatio: 1 / 3 },
       },
     ],
     "a one-repetition run reports exactly one repetition block",

@@ -14,6 +14,9 @@ import {
   featureLayerForArm,
 } from "./arms.ts";
 import { extractAutoTestDatabaseMetrics } from "./autotest-metrics.ts";
+import { materializeChoiceFixture } from "./corpus/choice-v1/workspace.ts";
+import { DISCOVERY_V1_ENV, DISCOVERY_V1_HIDDEN_FILE, DISCOVERY_V1_HIDDEN_OUT_ENV } from "./extensions/discovery-v1.ts";
+import { buildTurns } from "./trajectory.ts";
 import { verifyNonCodeTask } from "./corpus/non-code/verify.ts";
 import { AUTOTEST_FIXTURE_DIR } from "./corpus/autotest/workspace.ts";
 import { AUTOTEST_TDD_FIXTURE_DIR } from "./corpus/autotest-tdd/workspace.ts";
@@ -50,7 +53,9 @@ import {
   evaluateLaunch,
   formatPlan,
   repetitionsRefusal,
+  selectTasksById,
   suiteByName,
+  unknownTaskIds,
   type LaunchDecision,
   type LaunchOptions,
 } from "./plan.ts";
@@ -67,6 +72,8 @@ import type {
   CellMetrics,
   CellOutcome,
   CellResult,
+  FirstBatchCall,
+  FirstBatchRecord,
   IndexPreparation,
   MatrixCellConfig,
   ObservedRecord,
@@ -148,6 +155,32 @@ const EXIT_TIMEOUT_MS = 5_000;
 const EXIT_STOPPED = 3;
 const EXIT_REFUSED = 2;
 
+/** Safety margin on the predictive budget forecast: projected remaining cost is inflated by 20%. */
+export const BUDGET_FORECAST_MARGIN = 1.2;
+
+/**
+ * Predictive budget stop: `spent + mean-per-completed-cell * remaining * margin > budget`.
+ * The mean (spent / completed cells), not the most expensive observed cell, so one costly
+ * cell in a suite of otherwise cheap ones does not stop a run whose projected total fits.
+ * With zero completed cells there is no mean, so the forecast never stops the first cell
+ * (no NaN/Infinity behaviour); the hard stop on actual spend still guards every later cell.
+ */
+export function budgetForecastExceedsBudget(
+  spent: number,
+  completedCells: number,
+  remainingCells: number,
+  budget: number | undefined,
+): boolean {
+  if (budget === undefined || completedCells <= 0 || remainingCells <= 0) {
+    return false;
+  }
+  const meanPerCell = spent / completedCells;
+  if (!(meanPerCell > 0) || !Number.isFinite(meanPerCell)) {
+    return false;
+  }
+  return spent + meanPerCell * remainingCells * BUDGET_FORECAST_MARGIN > budget;
+}
+
 export interface PreparedRun {
   readonly worktree: string;
   readonly agentDir: string;
@@ -189,6 +222,8 @@ export interface PilotOptions {
   readonly baselinePackageRoot?: string;
   /** Pass `--approve` to every arm's host, aligning workspace trust across the comparison. */
   readonly approveWorkspaces?: boolean;
+  /** First-batch stop; absent falls back to the plan's setting (suite choice-v1 sets it). */
+  readonly firstBatch?: boolean;
 }
 
 export interface PilotSummary {
@@ -308,6 +343,11 @@ function emptyMetrics(): CellMetrics {
     repeatedTestCommandGroups: 0,
     searchAdoption: zeroSearchAdoption(),
   };
+}
+
+/** A first-batch call's arguments are valid when they are a plain object for a declared tool. */
+function firstBatchCallValid(toolName: string, args: unknown, arm: ArmDefinition): boolean {
+  return typeof args === "object" && args !== null && !Array.isArray(args) && arm.tools.includes(toolName);
 }
 
 function unverified(task: AgentTask, reason: string): VerifierResult {
@@ -493,6 +533,70 @@ function readToolOwnerRecord(agentDir: string): unknown | undefined {
   }
 }
 
+/**
+ * The host-evidenced hidden declarations from a discovery-v1 evidence record, or none.
+ *
+ * The record is what the host itself computed (`systemPromptOptions.hiddenTools` at
+ * `before_agent_start`, written by the discovery extension), never what the arm asserts: a
+ * missing or malformed record hides nothing, so the declared-tools check below fails closed.
+ */
+export function hiddenToolsFromEvidence(record: unknown): readonly string[] {
+  if (typeof record !== "object" || record === null || Array.isArray(record)) {
+    return [];
+  }
+  const hidden = (record as Record<string, unknown>)["hiddenTools"];
+  if (!Array.isArray(hidden)) {
+    return [];
+  }
+  return hidden.filter((name): name is string => typeof name === "string");
+}
+
+/** What the declared-tools check decided, on the list the model effectively receives. */
+export interface DeclaredToolsAssessment {
+  /** Transcript declarations minus the host-evidenced hidden set: what the request carries. */
+  readonly effective: readonly string[];
+  /** Arm tools (not expected hidden) the effective list does not declare. */
+  readonly missing: readonly string[];
+  /** Expected-hidden tools still present in the effective list. */
+  readonly wronglyDeclared: readonly string[];
+}
+
+/**
+ * Judges declared tools on the effective (request) list, as strictly as the transcript check
+ * judged the raw one.
+ *
+ * The host keeps a `hiddenDeclarations` name in the transcript's system message by contract
+ * (ADR-0012 \u00a74) and removes it only from the request, so the transcript list alone cannot
+ * distinguish "hidden from the model" from "declared to the model" -- the interface benchmark
+ * recorded exactly that instrument defect and moved its verification to request time. Here the
+ * subtraction is only the host-evidenced hidden set: a tool the arm hid but the host did not
+ * (no evidence, or evidence naming something else) stays in `effective` and still aborts.
+ */
+export function assessDeclaredTools(args: {
+  readonly declared: readonly string[];
+  readonly evidencedHidden: readonly string[];
+  readonly armTools: readonly string[];
+  readonly expectedHiddenTools?: readonly string[];
+}): DeclaredToolsAssessment {
+  const evidenced = new Set(args.evidencedHidden);
+  const effective = args.declared.filter((name) => !evidenced.has(name));
+  const hidden = new Set(args.expectedHiddenTools ?? []);
+  return {
+    effective,
+    missing: args.armTools.filter((tool) => !hidden.has(tool) && !effective.includes(tool)),
+    wronglyDeclared: [...hidden].filter((tool) => effective.includes(tool)),
+  };
+}
+
+/** The discovery hidden-declaration evidence the cell's agent directory holds, if it wrote any. */
+function readHiddenEvidence(agentDir: string): readonly string[] {
+  try {
+    return hiddenToolsFromEvidence(JSON.parse(readFileSync(join(agentDir, DISCOVERY_V1_HIDDEN_FILE), "utf8")) as unknown);
+  } catch {
+    return [];
+  }
+}
+
 async function runCell(
   cell: CellRun,
   options: PilotOptions,
@@ -513,6 +617,7 @@ async function runCell(
   let ownershipChecked = false;
   let ownershipFailures: readonly string[] | undefined;
   let sessionStatsForQuota: unknown;
+  let firstBatchRecordOuter: FirstBatchRecord | undefined;
 
   try {
     const refusedPolicy = unappliedPolicy(arm);
@@ -541,6 +646,12 @@ async function runCell(
     // told where to write only for that arm.
     const ownershipRecord: Record<string, string> =
       arm.integration === undefined ? {} : { [TOOL_OWNER_OUT_ENV]: join(agentDir, TOOL_OWNER_FILE) };
+    // The discovery extension likewise records the host's hidden set only where the runner
+    // named the file; an arm without the discovery variant states no such path.
+    const discoveryHiddenRecord: Record<string, string> =
+      arm.cellEnv?.[DISCOVERY_V1_ENV] === undefined
+        ? {}
+        : { [DISCOVERY_V1_HIDDEN_OUT_ENV]: join(agentDir, DISCOVERY_V1_HIDDEN_FILE) };
     // The prompt window opens after preparation; its duration is added back into the wall time.
     const promptAtMs = deps.now();
     const child = deps.launch({
@@ -549,9 +660,12 @@ async function runCell(
       cwd: prepared.worktree,
       // An arm that states an environment gets it, merged over the runner's own. Only the
       // replacement arm states one, because registration is decided from the host's environment.
-      env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord },
+      env: { ...childEnvironment(options.env), ...(arm.cellEnv ?? {}), ...ownershipRecord, ...discoveryHiddenRecord },
     });
 
+    const firstBatch = options.firstBatch ?? options.plan.firstBatch === true;
+    let firstBatchTriggered = false;
+    const firstBatchCalls: FirstBatchCall[] = [];
     let turns = 0;
     let limit: "turn-limit" | "wall-clock-limit" | "inactivity-timeout" | undefined;
     let missingTools: readonly string[] | undefined;
@@ -611,6 +725,11 @@ async function runCell(
     };
 
     child.onRecord((record) => {
+      // First-batch stop: once the first batch is recorded, later records are not part of
+      // this cell (the session-stats response after settling is the only exception).
+      if (firstBatchTriggered && !(record.type === "response" && record["command"] === "get_session_stats")) {
+        return;
+      }
       resetInactivityTimer();
       records.push({ record, atMs: deps.now() });
       // Pi drops a `--tools` name no extension registers and says nothing about it. The system
@@ -629,9 +748,15 @@ async function runCell(
         const declared = declaredTools(records);
         if (declared !== undefined) {
           toolsChecked = true;
-          const hidden = new Set(arm.expectedHiddenTools ?? []);
-          const missing = arm.tools.filter((tool) => !hidden.has(tool) && !declared.includes(tool));
-          const wronglyDeclared = [...hidden].filter((tool) => declared.includes(tool));
+          // The transcript still declares hidden tools by host contract; judge the effective
+          // (request) list -- transcript minus the host-evidenced hidden set -- with the same
+          // strictness: unevidenced hiding aborts exactly as a declared carrier did before.
+          const { missing, wronglyDeclared } = assessDeclaredTools({
+            declared,
+            evidencedHidden: readHiddenEvidence(agentDir),
+            armTools: arm.tools,
+            expectedHiddenTools: arm.expectedHiddenTools,
+          });
           if (missing.length > 0 || wronglyDeclared.length > 0) {
             if (missing.length > 0) missingTools = missing;
             errors.push(
@@ -643,6 +768,23 @@ async function runCell(
             if (!settled) {
               child.send({ id: "abort-tools", type: "abort" });
             }
+          }
+        }
+      }
+      if (record.type === "tool_execution_start") {
+        const toolName = typeof record["toolName"] === "string" ? record["toolName"] : "unknown";
+        const args = record["args"] ?? null;
+        firstBatchCalls.push({ toolName, args, valid: firstBatchCallValid(toolName, args, arm) });
+      }
+      if (record.type === "turn_end" && firstBatch && !firstBatchTriggered) {
+        const toolResults = record["toolResults"];
+        const batchProduced = firstBatchCalls.length > 0 || (Array.isArray(toolResults) && toolResults.length > 0);
+        if (batchProduced) {
+          firstBatchTriggered = true;
+          if (!settled) {
+            child.send({ id: "abort-first-batch", type: "abort" });
+            settled = true;
+            settleResolve?.();
           }
         }
       }
@@ -729,7 +871,26 @@ async function runCell(
       }),
       stats,
     );
-    verifier = await deps.verify(task, prepared.worktree);
+    if (firstBatch) {
+      const directAnswer = firstBatchCalls.length === 0;
+      const turnsBuilt = buildTurns(records, { run: runId, arm: arm.id, task: task.id, family: task.choiceFamily ?? task.taskClass, rep: repetition }, { promptTexts: [task.prompt] });
+      const firstTurn = turnsBuilt[0];
+      const declared = declaredTools(records);
+      firstBatchRecordOuter = {
+        reason: "first-batch-stop",
+        directAnswer,
+        calls: [...firstBatchCalls],
+        ...(declared === undefined ? {} : { declaredTools: declared }),
+        ...(metrics.usage.input + metrics.usage.cacheRead + metrics.usage.cacheWrite > 0 ? { promptTokens: metrics.usage.input + metrics.usage.cacheRead + metrics.usage.cacheWrite } : {}),
+        ...(metrics.usage.costUsd === undefined ? {} : { costUsd: metrics.usage.costUsd }),
+        ...(firstTurn === undefined ? {} : { prefixBytes: firstTurn.prefixBytes, modelMs: firstTurn.modelMs }),
+      };
+      verifier = unverified(task, directAnswer
+        ? "first-batch-stop: direct answer with no tool calls; decision recorded, not a task success"
+        : "first-batch-stop: first tool batch recorded; task not executed to completion");
+    } else {
+      verifier = await deps.verify(task, prepared.worktree);
+    }
     if (!ownershipChecked) {
       // No message ever arrived, so nothing was read: a claiming arm is still judged on the record
       // it should have written, instead of passing because the run failed for another reason.
@@ -748,7 +909,9 @@ async function runCell(
     outcome =
       missingTools !== undefined || ownershipFailures !== undefined || substitutionRefusal !== undefined
         ? "error"
-        : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
+        : firstBatch
+          ? ("first-batch-stop" as CellOutcome)
+          : (limit ?? (verifier.passed ? "verified-pass" : "verified-fail"));
   } catch (error) {
     finishedAtMs = deps.now();
     errors.push(error instanceof Error ? error.message : String(error));
@@ -806,6 +969,7 @@ async function runCell(
         : (options.baselinePackageRoot === undefined ? "(unset: --baseline-package-root required)" : resolve(options.baselinePackageRoot)),
     configHash: agentConfigHashForArm(arm),
     ...(evidence === undefined ? {} : { evidence }),
+    ...(firstBatchRecordOuter === undefined ? {} : { firstBatch: firstBatchRecordOuter }),
     quota: extractQuota({ records, sessionStats: sessionStatsForQuota }),
     ...(config === undefined
       ? {}
@@ -849,8 +1013,6 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
   let stopped: PilotStop = "completed";
   let spentUsd = 0;
   let spentTokens = 0;
-  let observedCellUsd = 0;
-  let observedCellTokens = 0;
 
   const writeAggregate = (stop: PilotStop): void => {
     const aggregate: PilotAggregate = {
@@ -918,14 +1080,13 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
       stopped = "attempts";
       break;
     }
-    const usdOverrun =
-      options.budgetUsd !== undefined &&
-      observedCellUsd > 0 &&
-      spentUsd + observedCellUsd * remaining > options.budgetUsd;
-    const tokenOverrun =
-      options.budgetTokens !== undefined &&
-      observedCellTokens > 0 &&
-      spentTokens + observedCellTokens * remaining > options.budgetTokens;
+    const usdOverrun = budgetForecastExceedsBudget(spentUsd, results.length, remaining, options.budgetUsd);
+    const tokenOverrun = budgetForecastExceedsBudget(
+      spentTokens,
+      results.length,
+      remaining,
+      options.budgetTokens,
+    );
     if (usdOverrun || tokenOverrun) {
       stopped = "budget";
       break;
@@ -960,19 +1121,17 @@ export async function runPilot(options: PilotOptions, deps: PilotDependencies): 
     const cellTokens = result.metrics.usage.total;
     spentUsd += cellUsd;
     spentTokens += cellTokens;
-    observedCellUsd = Math.max(observedCellUsd, cellUsd);
-    observedCellTokens = Math.max(observedCellTokens, cellTokens);
 
     if (options.budgetUsd !== undefined && result.metrics.usage.costUsd === undefined) {
       // A dollar cap cannot be enforced when the provider reports no cost.
       stopped = "budget";
       break;
     }
-    if (options.budgetUsd !== undefined && spentUsd > options.budgetUsd) {
+    if (options.budgetUsd !== undefined && spentUsd >= options.budgetUsd) {
       stopped = "budget";
       break;
     }
-    if (options.budgetTokens !== undefined && spentTokens > options.budgetTokens) {
+    if (options.budgetTokens !== undefined && spentTokens >= options.budgetTokens) {
       stopped = "budget";
       break;
     }
@@ -1005,15 +1164,19 @@ interface ParsedArguments extends LaunchOptions {
   readonly repetitions?: number;
   /** Arm ids to plan, in the order given. Absent plans every arm the suite registers. */
   readonly arms?: readonly string[];
+  /** Task ids to plan, comma-separated. Absent plans every task the suite registers. */
+  readonly tasks?: readonly string[];
   /** Persist raw RPC records JSONL next to each cell; default off. */
   readonly keepRaw?: boolean;
   /** Named multi-model matrix to expand (S17-S20); dry-run prints it without spending quota. */
   readonly matrix?: string;
+  /** End cells at the first tool batch (choice-v1); absent keeps the suite default. */
+  readonly firstBatch?: boolean;
 }
 
 const USAGE = [
-  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] [--matrix <primary|multi-model|thinking>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>] [--baseline-package-root <checkout at 4f48aec>] [--approve-workspaces]",
-  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>] [--baseline-package-root <path>] [--approve-workspaces]",
+  "usage: node benchmarks/agents/runner.ts --dry-run [--suite agents|non-code|repos|headroom|scale|arch|hard|autotest] [--arms <ids>] [--tasks <id,id>] [--matrix <primary|multi-model|thinking>] --model <provider/model> [--provider <p>] [--thinking <level>] [--repetitions <n>] [--baseline-package-root <checkout at 4f48aec>] [--approve-workspaces]",
+  "       node benchmarks/agents/runner.ts --model <provider/model> --max-attempts <n> --budget-usd <x> [--arms K2,K3] [--tasks <id,id>] [--repetitions <n>] [--keep-raw] [--inactivity-timeout-ms <ms|0>] [--baseline-package-root <path>] [--approve-workspaces]",
   "         (live runs also need PI_CI_PILOT_APPROVED=1; results go to --out <temp dir>; arm S0 needs --baseline-package-root, HEAD is never substituted)",
 ].join("\n");
 
@@ -1029,8 +1192,10 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
   let repetitions: number | undefined;
   let inactivityTimeoutMs: number | undefined;
   let arms: string[] | undefined;
+  let tasks: string[] | undefined;
   let dryRun = false;
   let keepRaw = false;
+  let firstBatch = false;
   let baselinePackageRoot: string | undefined;
   let approveWorkspaces = false;
   let matrix: string | undefined;
@@ -1044,6 +1209,9 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
         break;
       case "--keep-raw":
         keepRaw = true;
+        break;
+      case "--first-batch":
+        firstBatch = true;
         break;
       case "--approve-workspaces":
         approveWorkspaces = true;
@@ -1078,6 +1246,21 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
         } else {
           outDir = value;
         }
+        index += 1;
+        break;
+      }
+      case "--tasks": {
+        if (value === undefined) {
+          return "--tasks needs a value";
+        }
+        const ids = value
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0);
+        if (ids.length === 0) {
+          return "--tasks needs at least one task id";
+        }
+        tasks = ids;
         index += 1;
         break;
       }
@@ -1145,7 +1328,9 @@ function parseArguments(argv: readonly string[]): ParsedArguments | string {
     ...(inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs }),
     ...(outDir === undefined ? {} : { outDir }),
     ...(arms === undefined ? {} : { arms }),
+    ...(tasks === undefined ? {} : { tasks }),
     ...(keepRaw ? { keepRaw: true } : {}),
+    ...(firstBatch ? { firstBatch: true } : {}),
     ...(baselinePackageRoot === undefined ? {} : { baselinePackageRoot }),
     ...(approveWorkspaces ? { approveWorkspaces: true } : {}),
     ...(matrix === undefined ? {} : { matrix }),
@@ -1174,6 +1359,22 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     return EXIT_REFUSED;
   }
 
+  // A --tasks filter narrows the suite's tasks before any plan is built, exactly like --arms
+  // narrows arms: the cell count, the estimated attempts and the attempt cap all follow the
+  // filtered plan. An unknown id is refused loudly (never skipped), so a typo cannot silently
+  // measure a different task set than the one asked for.
+  const unknownTasks = unknownTaskIds(suite.tasks, parsed.tasks ?? []);
+  if (unknownTasks.length > 0) {
+    context.writeError(
+      `unknown task${unknownTasks.length === 1 ? "" : "s"} ${unknownTasks.join(", ")} for suite "${suite.name}"; ` +
+        `known: ${suite.tasks.map((task) => task.id).join(", ")}`,
+    );
+    context.writeError(USAGE);
+    return EXIT_REFUSED;
+  }
+  const plannedTasks =
+    parsed.tasks === undefined ? suite.tasks : selectTasksById(suite.tasks, parsed.tasks);
+
   // Matrix mode (S17-S20): expand the named matrix into provenance-carrying cells. A dry run
   // prints the expansion and launches nothing; a live run executes the aligned matrix plan.
   if (parsed.matrix !== undefined) {
@@ -1181,7 +1382,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     try {
       matrix = expandMatrix({
         name: parsed.matrix,
-        tasks: suite.tasks,
+        tasks: plannedTasks,
         hostVersion: context.deps.hostVersion(),
         runDate: new Date().toISOString().slice(0, 10),
         ...(parsed.repetitions === undefined ? {} : { repetitions: parsed.repetitions }),
@@ -1195,7 +1396,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     for (const line of formatMatrixPlan(matrix)) context.write(line);
     context.write("dry run: no process was started");
     if (parsed.dryRun) return 0;
-    const plan = buildMatrixPlan(matrix, { tasks: suite.tasks, suite: suite.name });
+    const plan = buildMatrixPlan(matrix, { tasks: plannedTasks, suite: suite.name });
     const decision = evaluateLaunch({
       plan,
       options: { ...parsed, model: parsed.model ?? plan.model, provider: parsed.provider ?? plan.provider, thinking: parsed.thinking ?? plan.thinking },
@@ -1269,7 +1470,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
   }
 
   const plan = buildPlan({
-    tasks: suite.tasks,
+    tasks: plannedTasks,
     arms: plannedArms,
     suite: suite.name,
     model: parsed.model ?? "",
@@ -1278,6 +1479,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
     ...(parsed.thinking === undefined ? {} : { thinking: parsed.thinking }),
     ...(parsed.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: parsed.baselinePackageRoot }),
     ...(parsed.approveWorkspaces === undefined ? {} : { approveWorkspaces: parsed.approveWorkspaces }),
+    ...((parsed.firstBatch ?? suite.firstBatch) === true ? { firstBatch: true } : {}),
   });
   const decision = evaluateLaunch({ plan, options: parsed, env: context.env });
 
@@ -1315,6 +1517,7 @@ export async function main(argv: readonly string[], context: MainContext): Promi
       ...(parsed.keepRaw === true ? { keepRaw: true } : {}),
       ...(parsed.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: parsed.baselinePackageRoot }),
       ...(parsed.approveWorkspaces === undefined ? {} : { approveWorkspaces: parsed.approveWorkspaces }),
+      ...(parsed.firstBatch === undefined ? {} : { firstBatch: parsed.firstBatch }),
       outDir,
       env: context.env,
     },
@@ -1337,7 +1540,9 @@ export function createLiveDependencies(): PilotDependencies {
     now: () => Date.now(),
     hostVersion: installedHostVersion,
     prepare: async (cell) => {
-      const fixture = await materializeWorkspace(cell.task);
+      const fixture = cell.task.fixture === "choice-v1"
+        ? await materializeChoiceFixture(cell.task.id)
+        : await materializeWorkspace(cell.task);
       if (cell.task.plant !== undefined) {
         await plantDefect(fixture.root, cell.task.plant);
       }
@@ -1356,6 +1561,9 @@ export function createLiveDependencies(): PilotDependencies {
     launch: spawnRpcChild,
     indexPrep: (worktree) => prepareCodegraphIndex(worktree),
     verify: async (task, worktree) => {
+      if (task.fixture === "choice-v1") {
+        return unverified(task, "choice-v1 cells are decisions measured by first-batch stop; no task verifier");
+      }
       if (task.fixture === "non-code") {
         return await verifyNonCodeTask({ task, worktree });
       }

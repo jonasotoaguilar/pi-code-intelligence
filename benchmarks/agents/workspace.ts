@@ -103,6 +103,45 @@ function commitDate(index: number): string {
   return new Date(Date.UTC(2026, 0, 1 + index, 12, 0, 0)).toISOString();
 }
 
+export interface CleanupWorktreeOptions {
+  readonly retries?: number;
+  readonly retryDelayMs?: number;
+  readonly removeSync?: (path: string) => void;
+  readonly sleepSync?: (ms: number) => void;
+  readonly log?: (message: string) => void;
+}
+
+const RETRYABLE_CLEANUP_CODES = new Set(["ENOTEMPTY", "EBUSY"]);
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Remove a temp worktree without ever killing a finished run: retry transient
+ * ENOTEMPTY/EBUSY (build artefacts still being written under e.g. `target/debug/deps`)
+ * with backoff, then log and continue — an uncleaned temp dir is litter, not a failure.
+ */
+export function cleanupWorktree(root: string, options: CleanupWorktreeOptions = {}): boolean {
+  const retries = options.retries ?? 3;
+  const baseDelayMs = options.retryDelayMs ?? 100;
+  const removeSync = options.removeSync ?? ((path: string): void => rmSync(path, { recursive: true, force: true }));
+  const sleepSync =
+    options.sleepSync ?? ((ms: number): void => { Atomics.wait(sleepBuffer, 0, 0, ms); });
+  const log = options.log ?? ((message: string): void => { console.error(message); });
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      removeSync(root);
+      return !existsSync(root);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== undefined && RETRYABLE_CLEANUP_CODES.has(code) && attempt < retries) {
+        sleepSync(baseDelayMs * 2 ** attempt);
+        continue;
+      }
+      log(`workspace cleanup: could not remove ${root} (${code ?? String(error)}); continuing with it left behind`);
+      return false;
+    }
+  }
+}
+
 export interface MaterializedFixture {
   readonly root: string;
   /** HEAD of the scripted history; identical for every materialization. */
@@ -111,11 +150,34 @@ export interface MaterializedFixture {
 }
 
 /**
+ * Make a copied repository's history end at its pinned commit (S16).
+ *
+ * The cached clone carries every ref and object the remote ever published, including commits made
+ * after the pinned parent — a cell could read the solution with `git show <later-commit>`. The
+ * cell keeps its detached HEAD at the pinned commit and every ancestor of it, but loses the
+ * remote, every branch/tag/other ref, all reflogs, and every object unreachable from HEAD, so no
+ * later commit (in particular the change a task is graded against) exists inside the cell.
+ */
+async function isolateHistoryAtPinnedCommit(root: string): Promise<void> {
+  const remotes = (await gitOrThrow(root, ["remote"])).trim().split("\n").filter(Boolean);
+  for (const remote of remotes) {
+    await gitOrThrow(root, ["remote", "remove", remote]);
+  }
+  const refs = (await gitOrThrow(root, ["for-each-ref", "--format=%(refname)"])).trim().split("\n").filter(Boolean);
+  for (const ref of refs) {
+    await gitOrThrow(root, ["update-ref", "-d", ref]);
+  }
+  await gitOrThrow(root, ["reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all"]);
+  await gitOrThrow(root, ["gc", "--prune=now", "--quiet"]);
+}
+
+/**
  * A cloned repository as a cell workspace.
  *
  * The cache is copied, never handed to a cell: a cell mutates its tree (edits, commits, even a
  * `git clean`), and the cache must survive that unchanged for the next cell. `.git` comes along,
- * because several tasks ask about history.
+ * because several tasks ask about history — but only up to the pinned commit: see
+ * {@link isolateHistoryAtPinnedCommit} (S16, no solution reachable from later commits).
  */
 export async function materializeRepository(repo: RepositorySource): Promise<MaterializedFixture> {
   const cached = ensureRepository(repo);
@@ -128,6 +190,7 @@ export async function materializeRepository(repo: RepositorySource): Promise<Mat
   // real fresh clone does not, so never seed a cell with another path's (possibly stale) index.
   // Only the repository-root directory is skipped: a tracked nested `.codegraph` belongs to the tree.
   copyTree(cached.path, root, new Set([".codegraph"]));
+  await isolateHistoryAtPinnedCommit(root);
   const fixtureCommit = (await gitOrThrow(root, ["rev-parse", "HEAD"])).trim();
   let cleaned = false;
   return {
@@ -138,7 +201,7 @@ export async function materializeRepository(repo: RepositorySource): Promise<Mat
         return;
       }
       cleaned = true;
-      rmSync(root, { recursive: true, force: true });
+      cleanupWorktree(root);
     },
   };
 }
@@ -239,7 +302,7 @@ export async function materializeFixture(): Promise<MaterializedFixture> {
       }
       cleaned = true;
       assertTempPath(root);
-      rmSync(root, { recursive: true, force: true });
+      cleanupWorktree(root);
     },
   };
 }
@@ -441,6 +504,6 @@ export async function prepareCodegraphIndex(
     }
     return { ms, ...diagnostics() };
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    cleanupWorktree(home);
   }
 }

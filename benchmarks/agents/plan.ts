@@ -13,6 +13,8 @@ import {
   AUTOTEST_POLICY_ARMS,
   CODE_MODE_ARMS,
   CODEMODE_GUIDANCE_ARMS,
+  DISCOVERY_V1_ARMS,
+  GXP_GREP_ARMS,
   SEARCH_OPERATIONS_ARMS,
   HIDE_TOOLS_ARMS,
   K_ARM_REFUSALS,
@@ -32,7 +34,9 @@ import { AUTOTEST_TASKS } from "./corpus/autotest/tasks.ts";
 import { AUTOTEST_TDD_TASKS } from "./corpus/autotest-tdd/tasks.ts";
 import { HARD_TASKS } from "./corpus/hard/tasks.ts";
 import { NON_CODE_TASKS } from "./corpus/non-code/tasks.ts";
+import { CHOICE_V1_TASKS } from "./corpus/choice-v1/tasks.ts";
 import { HEADROOM_TASKS } from "./corpus/headroom/tasks.ts";
+import { LARGE_V1_TASKS } from "./corpus/large-v1/tasks.ts";
 import { REPO_TASKS } from "./corpus/repos/tasks.ts";
 import { SCALE_TASKS } from "./corpus/scale/tasks.ts";
 import { TASKS } from "./corpus/tasks.ts";
@@ -42,6 +46,7 @@ import { DEFAULT_RUN_SEED } from "./types.ts";
 import type {
   AgentTask,
   ArmDefinition,
+  ArmId,
   MatrixCellConfig,
   ObservedRecord,
   OfficialModel,
@@ -415,7 +420,12 @@ export interface PilotSuite {
   readonly selectableArms?: readonly ArmDefinition[];
   /** First line of the printed plan; the `agents` value is the one recorded B03 runs used. */
   readonly planLabel: string;
+  /** End cells at the first tool batch (choice-v1); absent keeps full-trajectory behaviour. */
+  readonly firstBatch?: boolean;
 }
+
+/** The §6 C1 arms in the stated order: A, S, SP, L0S, LD, LG, L1S, LP, LE, LN. */
+export const CHOICE_V1_ARM_IDS: readonly ArmId[] = ["A", "S", "SP", "L0S", "LD", "LG", "L1S", "LP", "LE", "LN"];
 
 /**
  * The suite registry. A suite is a pair of committed corpora, never a branch inside `main`: adding
@@ -436,7 +446,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     // Bare Pi, bare Pi plus this package, the shipped-guidance arm, and the same-name replacement
     // arm: the comparison the owner asked for, plus whether replacing beats adding.
     arms: [armById("A"), armById("C"), ...PROMPT_ARMS, ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS],
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS, ...GXP_GREP_ARMS],
   },
   headroom: {
     name: "headroom",
@@ -474,6 +484,8 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...HIDE_TOOLS_ARMS,
       ...SURFACE_VARIANT_ARMS,
       ...REPLACEMENT_ABLATION_ARMS,
+      ...DISCOVERY_V1_ARMS,
+      ...GXP_GREP_ARMS,
     ],
   },
   hard: {
@@ -481,7 +493,7 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     planLabel: "Hard pilot plan (vulnerability and refactor tasks)",
     tasks: HARD_TASKS,
     arms: [armById("A"), armById("C"), ...REPLACEMENT_ARMS],
-    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS],
+    selectableArms: [...SEARCH_WORKFLOW_ARMS, ...AUTOTEST_ARMS, ...CODE_MODE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, armById("S"), ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS, ...DISCOVERY_V1_ARMS, ...GXP_GREP_ARMS],
   },
   autotest: {
     name: "autotest",
@@ -508,7 +520,37 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
     arms: [armById("A"), armById("S")],
     // S20 baseline aliases A-CM/BV are selectable here without changing the default A/S plan.
     // changing the default A/S plan.
-    selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS],
+    selectableArms: [armById("A-CM"), armById("BV"), PRODUCT_SEARCH_ONLY, ...SEARCH_ADOPTION_ARMS, ...SEARCH_CIE_ARMS, ...CONTEXT_ENGINE_ARMS, ...CONTEXT_GATE_MATRIX_ARMS, ...TOOL_GUIDANCE_MATRIX_ARMS, ...CODE_MODE_ARMS, ...CODEMODE_GUIDANCE_ARMS, ...SEARCH_OPERATIONS_ARMS, ...HIDE_TOOLS_ARMS, ...SURFACE_VARIANT_ARMS, ...REPLACEMENT_ABLATION_ARMS, ...DISCOVERY_V1_ARMS, ...GXP_GREP_ARMS],
+  },
+  "choice-v1": {
+    name: "choice-v1",
+    planLabel: "Choice-v1 plan (first natural choice, first-batch stop)",
+    tasks: CHOICE_V1_TASKS,
+    // §6 C1 arms in the stated order: A, S, SP, L0S, LD, LG, L1S, LP, LE, LN. These are
+    // decisions, not tasks: no verifier, 1 repetition, first-batch stop (120 cells).
+    arms: CHOICE_V1_ARM_IDS.map((id) => armById(id)),
+    // GXP cycle 2 (S80): the first-decision arms are selectable here only, never default.
+    // GR1/GR2/GR5/GR3F/GR4F stay off this suite (their cycles are separate).
+    selectableArms: [
+      ...CHOICE_V1_ARM_IDS.map((id) => armById(id)),
+      armById("GR0"),
+      armById("GR3"),
+      armById("GR3N"),
+      armById("GR3E"),
+      armById("GR4"),
+      armById("GR4N"),
+      armById("GR4E"),
+    ],
+    firstBatch: true,
+  },
+  "large-v1": {
+    name: "large-v1",
+    planLabel: "Large-v1 plan (real multi-file changes on pinned repositories)",
+    tasks: LARGE_V1_TASKS,
+    // Bare Pi against the shipped product surface by default; the discovery L1S/LPR arms are
+    // selectable with --arms, exactly as on workflow/tooling, without changing the default plan.
+    arms: [armById("A"), armById("S")],
+    selectableArms: [armById("L1S"), armById("LPR"), ...GXP_GREP_ARMS],
   },
   tooling: {
     name: "tooling",
@@ -530,9 +572,26 @@ export const SUITES: Readonly<Record<SuiteName, PilotSuite>> = {
       ...HIDE_TOOLS_ARMS,
       ...SURFACE_VARIANT_ARMS,
       ...REPLACEMENT_ABLATION_ARMS,
+      ...DISCOVERY_V1_ARMS,
+      ...GXP_GREP_ARMS,
     ],
   },
 };
+
+/** Task ids in `ids` that no task in `tasks` carries, in request order. */
+export function unknownTaskIds(tasks: readonly AgentTask[], ids: readonly string[]): string[] {
+  return ids.filter((id) => !tasks.some((task) => task.id === id));
+}
+
+/**
+ * The tasks named by `ids`, in suite order (never request order, so counterbalancing is
+ * independent of how the caller spelled the list). Callers refuse unknown ids first via
+ * {@link unknownTaskIds}; an unknown id here simply matches nothing.
+ */
+export function selectTasksById(tasks: readonly AgentTask[], ids: readonly string[]): AgentTask[] {
+  const wanted = new Set(ids);
+  return tasks.filter((task) => wanted.has(task.id));
+}
 
 /** The suite a command runs when no `--suite` is given, and the order the refusal names them in. */
 export const DEFAULT_SUITE: SuiteName = "agents";
@@ -548,6 +607,8 @@ export const SUITE_NAMES = [
   "autotest-tdd",
   "workflow",
   "tooling",
+  "choice-v1",
+  "large-v1",
 ] as const;
 
 /** The named suite, or `undefined` so the caller can refuse it with its own message. */
@@ -571,6 +632,8 @@ export interface BuildPlanInput {
   readonly baselinePackageRoot?: string;
   /** Grant workspace trust (`--approve`) to every arm in this plan, aligning trust across arms. */
   readonly approveWorkspaces?: boolean;
+  /** First-batch stop for every cell; defaults from the suite definition (choice-v1 on). */
+  readonly firstBatch?: boolean;
 }
 
 /** The pre-registered arm-order rule: task `i`, repetition `r` starts at `(i + r) mod arms.length`. */
@@ -634,6 +697,7 @@ export function buildPlan(input: BuildPlanInput): RunPlan {
     seed: input.seed ?? DEFAULT_RUN_SEED,
     ...(input.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: input.baselinePackageRoot }),
     ...(input.approveWorkspaces === undefined ? {} : { approveWorkspaces: input.approveWorkspaces }),
+    ...(input.firstBatch === true ? { firstBatch: true } : {}),
     arms: input.arms,
     tasks: input.tasks,
     cells,
@@ -654,6 +718,8 @@ export interface LaunchOptions {
   readonly baselinePackageRoot?: string;
   /** Pass the host `--approve` trust grant to every arm, aligning trust across the comparison. */
   readonly approveWorkspaces?: boolean;
+  /** First-batch stop for every cell in the plan. */
+  readonly firstBatch?: boolean;
 }
 
 export interface LaunchDecision {
@@ -666,6 +732,7 @@ export interface LaunchDecision {
   readonly inactivityTimeoutMs?: number;
   readonly baselinePackageRoot?: string;
   readonly approveWorkspaces?: boolean;
+  readonly firstBatch?: boolean;
 }
 
 function isPositiveInteger(value: number): boolean {
@@ -831,6 +898,7 @@ export function evaluateLaunch(input: LaunchInput): LaunchDecision {
     ...(options.inactivityTimeoutMs === undefined ? {} : { inactivityTimeoutMs: options.inactivityTimeoutMs }),
     ...(options.baselinePackageRoot === undefined ? {} : { baselinePackageRoot: options.baselinePackageRoot }),
     ...(options.approveWorkspaces === undefined ? {} : { approveWorkspaces: options.approveWorkspaces }),
+    ...(options.firstBatch === undefined ? {} : { firstBatch: options.firstBatch }),
   };
 }
 
@@ -888,6 +956,9 @@ export function formatPlan(plan: RunPlan, decision: LaunchDecision): string[] {
         `memoryContext ${arm.features.memoryContext ? "on" : "off"} (no host memory client seam in runner), ` +
         `handoffContext ${arm.features.handoffContext ? "on" : "off"} (no host handoff bundle seam in runner, so off delivers nothing falsely)`,
     );
+  }
+  if (plan.firstBatch === true) {
+    lines.push("first-batch: on (each cell ends at its first tool batch as first-batch-stop; a decision, never a task success)");
   }
   if (plan.approveWorkspaces === true) {
     lines.push("workspace trust: --approve-workspaces on (--approve passed to every arm; trust aligned across arms)");

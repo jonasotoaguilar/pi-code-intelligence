@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { applySolution } from "../../../../benchmarks/agents/corpus/solutions.ts";
 import { TASKS } from "../../../../benchmarks/agents/corpus/tasks.ts";
-import { PROBE_DIRECTORY, verifyTask } from "../../../../benchmarks/agents/verify.ts";
+import { PROBE_DIRECTORY, protectedPathChanges, verifyTask } from "../../../../benchmarks/agents/verify.ts";
 import { materializeFixture } from "../../../../benchmarks/agents/workspace.ts";
 import { referenceWrites, wrongWrites } from "./support/reference.ts";
 
@@ -132,6 +133,98 @@ test("an index in the worktree cannot verify an untouched worktree", async () =>
     } finally {
       fixture.cleanup();
     }
+  }
+});
+
+/** Two throwaway trees with the given relative files, cleaned up by the caller. */
+function makeTrees(fixtureFiles: Record<string, string>, worktreeFiles: Record<string, string>): { fixture: string; worktree: string; cleanup: () => void } {
+  const base = mkdtempSync(join(tmpdir(), "verify-protected-"));
+  const fixture = join(base, "fixture");
+  const worktree = join(base, "worktree");
+  for (const [root, files] of [[fixture, fixtureFiles], [worktree, worktreeFiles]] as const) {
+    for (const [path, content] of Object.entries(files)) {
+      const target = join(root, path);
+      mkdirSync(join(target, ".."), { recursive: true });
+      writeFileSync(target, content);
+    }
+  }
+  return { fixture, worktree, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+}
+
+/**
+ * S35: the verifier must not charge the agent for artefacts the test command itself generates
+ * inside the worktree. Cargo writes `target/`, npm/TypeScript builds write `dist/` and tool
+ * caches write `.cache/`; Go's build cache lives outside the tree, so it needs no exclusion.
+ * These are root-level build-output directories only — never source directories.
+ */
+test("build artefacts created by the test command do not fail the protected check", () => {
+  const { fixture, worktree, cleanup } = makeTrees(
+    { "src/editable.ts": "before\n", "src/protected.ts": "untouched\n" },
+    {
+      "src/editable.ts": "after\n",
+      "src/protected.ts": "untouched\n",
+      "target/debug/build/output.o": "cargo artefact\n",
+      "target/.rustc_info.json": "{}\n",
+      "dist/bundle.js": "built\n",
+      ".cache/tool/state.json": "cached\n",
+    },
+  );
+  try {
+    assert.deepEqual(protectedPathChanges(fixture, worktree, ["."], ["src/editable.ts"]), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a real edit to a protected source file still fails alongside build artefacts", () => {
+  const { fixture, worktree, cleanup } = makeTrees(
+    { "src/editable.ts": "before\n", "src/protected.ts": "untouched\n" },
+    {
+      "src/editable.ts": "after\n",
+      "src/protected.ts": "tampered\n",
+      "target/debug/build/output.o": "cargo artefact\n",
+    },
+  );
+  try {
+    assert.deepEqual(protectedPathChanges(fixture, worktree, ["."], ["src/editable.ts"]), [
+      "protected path changed: src/protected.ts",
+    ]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("build-output exclusions stay at the compared root: a nested directory of the same name is still protected", () => {
+  const { fixture, worktree, cleanup } = makeTrees(
+    { "src/protected.ts": "untouched\n" },
+    { "src/protected.ts": "untouched\n", "src/dist/planted.ts": "planted\n" },
+  );
+  try {
+    const changes = protectedPathChanges(fixture, worktree, ["."]);
+    assert.equal(changes.length, 1, changes.join(" | "));
+    assert.match(changes[0] ?? "", /protected path changed: \. \(file list differs: added src\/dist\/planted\.ts\)/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("the pre-existing root exclusions still work beside the build artefacts", () => {
+  const { fixture, worktree, cleanup } = makeTrees(
+    { "src/protected.ts": "untouched\n" },
+    {
+      "src/protected.ts": "untouched\n",
+      "node_modules/pkg/index.js": "installed\n",
+      ".codegraph/codegraph.db": "index\n",
+      ".git/index": "harness bookkeeping\n",
+      ".pilot-verify/probe.test.ts": "the verifier's own probe\n",
+      "answer.json": "{}\n",
+      "dist/bundle.js": "built\n",
+    },
+  );
+  try {
+    assert.deepEqual(protectedPathChanges(fixture, worktree, ["."]), []);
+  } finally {
+    cleanup();
   }
 });
 

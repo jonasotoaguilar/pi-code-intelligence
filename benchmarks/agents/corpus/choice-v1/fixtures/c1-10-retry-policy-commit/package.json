@@ -1,0 +1,5 @@
+{
+  "name": "policy-service",
+  "private": true,
+  "type": "module"
+}
